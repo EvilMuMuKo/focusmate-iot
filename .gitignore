@@ -16,3 +16,6 @@ runtime_state.json
 
 # Local verification artifacts
 .verification/
+
+# Real annotated sensing sessions are local human data; do not commit by default.
+annotations/

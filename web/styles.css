@@ -225,6 +225,7 @@ body {
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 99px; margin-right: 7px; }
 .dot.distance { background: var(--accent); }
 .dot.score { background: var(--accent-2); }
+.dot.scenario { background: #8f7cff; }
 
 .metric-row { display: flex; align-items: baseline; gap: 8px; }
 .metric-row strong {

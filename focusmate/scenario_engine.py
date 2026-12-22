@@ -1,0 +1,781 @@
+# -*- coding: utf-8 -*-
+"""Scenario-specific inference engines built on the shared DSP layer.
+
+The engines are deliberately explicit about uncertainty. They do not claim body-pose
+measurement from a single ultrasonic echo; they infer occupancy, range behavior,
+motion intensity, doorway events, and attachment attitude as separate layers.
+"""
+from __future__ import annotations
+
+import math
+import statistics
+import time
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+from .dsp import BayesianRunLengthDetector, CuSumChangeDetector, RobustDistanceTracker, finite_float, window_metrics
+
+
+SCENARIO_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "desk_copilot": {
+        "presence_max_cm": 90.0,
+        "away_min_cm": 120.0,
+        "too_close_cm": 35.0,
+        "close_hysteresis_cm": 4.0,
+        "close_confirm_seconds": 1.5,
+        "presence_response_seconds": 2.0,
+        "sedentary_seconds": 45.0,  # short demo default; production default is 45 minutes
+        "sedentary_range_cm": 2.0,
+        "active_rms_cm": 0.65,
+        "mount_warn_deg": 10.0,
+    },
+    "nightguard_backrest": {
+        "empty_distance_cm": 165.0,
+        "lying_distance_cm": 116.0,
+        "situp_distance_cm": 84.0,
+        "empty_margin_cm": 9.0,
+        "situp_margin_cm": 11.0,
+        "moving_rms_cm": 0.9,
+        "moving_range_cm": 5.0,
+        "exit_window_seconds": 10.0,
+        "uncertain_valid_ratio": 0.35,
+        "mount_warn_deg": 10.0,
+    },
+    "roompulse_doorway": {
+        "baseline_distance_cm": 210.0,
+        "baseline_adaptation": 0.006,
+        "trigger_depletion_cm": 28.0,
+        "end_depletion_cm": 12.0,
+        "end_hold_seconds": 0.8,
+        "min_event_seconds": 0.9,
+        "max_event_seconds": 8.0,
+        "vacancy_setback_seconds": 180.0,
+        "beam_tilted_inside": True,
+        "min_direction_confidence": 0.55,
+    },
+}
+
+
+def _merge_defaults(profile: str, overrides: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    cfg = dict(SCENARIO_DEFAULTS[profile])
+    if overrides:
+        cfg.update(overrides)
+    return cfg
+
+
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+def _linear_slope(rows: List[Tuple[float, float]]) -> float:
+    if len(rows) < 2:
+        return 0.0
+    t0 = rows[0][0]
+    xs = [ts - t0 for ts, _v in rows]
+    ys = [v for _ts, v in rows]
+    xm = statistics.fmean(xs)
+    ym = statistics.fmean(ys)
+    denom = sum((x - xm) ** 2 for x in xs)
+    if denom <= 1e-9:
+        return 0.0
+    return sum((x - xm) * (y - ym) for x, y in zip(xs, ys)) / denom
+
+
+def _pearson(xs: List[float], ys: List[float]) -> float:
+    if len(xs) < 3 or len(xs) != len(ys):
+        return 0.0
+    xm = statistics.fmean(xs)
+    ym = statistics.fmean(ys)
+    num = sum((x - xm) * (y - ym) for x, y in zip(xs, ys))
+    den = math.sqrt(sum((x - xm) ** 2 for x in xs) * sum((y - ym) ** 2 for y in ys))
+    return num / den if den > 1e-12 else 0.0
+
+
+def _triangle_template(u: float, attack: float) -> float:
+    if u <= 0.0 or u >= 1.0:
+        return 0.0
+    if u < attack:
+        return u / max(1e-6, attack)
+    return max(0.0, 1.0 - (u - attack) / max(1e-6, 1.0 - attack))
+
+
+class ScenarioEngine:
+    """Stateful edge inference for one ultrasonic+IMU node."""
+
+    def __init__(self, profile: str = "desk_copilot", overrides: Optional[Dict[str, Any]] = None, expected_dt: float = 1.0):
+        if profile not in SCENARIO_DEFAULTS:
+            raise ValueError("unknown scenario profile: %s" % profile)
+        self.profile = profile
+        self.user_overrides = dict(overrides or {})
+        self.cfg = _merge_defaults(profile, overrides)
+        self.expected_dt = max(0.1, float(expected_dt))
+        self.tracker = RobustDistanceTracker()
+        self.cpd = BayesianRunLengthDetector(hazard=0.012, mu0=1.2, beta0=0.02)
+        self.cusum = CuSumChangeDetector(drift_allowance=0.015, threshold=0.11, adaptation=0.025)
+        self.filtered_rows: Deque[Tuple[float, float]] = deque(maxlen=600)
+        self.events: List[Dict[str, Any]] = []
+        self.last_ts: Optional[float] = None
+        self.last_cp = {"cp_probability": 0.0, "map_run_length": 0.0, "expected_run_length": 0.0, "run_length_entropy": 0.0}
+        self.last_cusum = {"alarm": False, "statistic": 0.0, "mean": 0.0}
+        self.mount_baseline: Optional[Tuple[float, float]] = None
+        self.mount_delta_deg = 0.0
+
+        # Desk state
+        self.presence_belief = 0.5
+        self.close_seconds = 0.0
+        self.close_active = False
+        self.sedentary_seconds = 0.0
+
+        # NightGuard state
+        self.last_occupied_ts: Optional[float] = None
+        self.backrest_baseline_pitch: Optional[float] = None
+        self.out_of_bed_latch = False
+
+        # RoomPulse state
+        self.baseline_distance = float(self.cfg.get("baseline_distance_cm", 210.0)) if profile == "roompulse_doorway" else 0.0
+        self.crossing_active = False
+        self.crossing_start = 0.0
+        self.crossing_rows: List[Tuple[float, float]] = []
+        self.crossing_below_since: Optional[float] = None
+        self.enter_count = 0
+        self.exit_count = 0
+        self.occupancy_count = 0
+        self.occupancy_confidence = 0.5
+        self.count_mismatch_count = 0
+        self.doorway_blocked = False
+        self.last_count_update_ts: Optional[float] = None
+        self.vacancy_since: Optional[float] = None
+        self.completed_crossings: List[Dict[str, Any]] = []
+        self.shape_rows: Deque[Tuple[float, float]] = deque(maxlen=120)
+
+        self.state = "initializing"
+        self.state_since: Optional[float] = None
+
+    def _set_state(self, ts: float, state: str, reason: str, extra: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        if self.state_since is None:
+            self.state_since = ts
+        if state == self.state:
+            return None
+        previous = self.state
+        self.state = state
+        self.state_since = ts
+        event = {
+            "type": "scenario_state_change",
+            "scenario": self.profile,
+            "state": state,
+            "previous": previous,
+            "reason": reason,
+            "ts": round(ts, 3),
+        }
+        if extra:
+            event.update(extra)
+        self.events.append(event)
+        return event
+
+    def _state_age(self, ts: float) -> float:
+        return max(0.0, ts - (self.state_since if self.state_since is not None else ts))
+
+    def _base_update(self, sample: Dict[str, Any]) -> Dict[str, Any]:
+        sample_ts = finite_float(sample.get("sample_ts"))
+        ts = sample_ts if sample_ts is not None else time.time()
+        track = self.tracker.update(ts, sample.get("distance"))
+        dt = max(0.05, min(3.0, ts - self.last_ts)) if self.last_ts is not None else self.expected_dt
+        self.last_ts = ts
+        if track.distance is not None:
+            self.filtered_rows.append((ts, track.distance))
+            scaled = track.distance / 100.0
+            self.last_cp = self.cpd.update(scaled)
+            self.last_cusum = self.cusum.update(scaled)
+
+        roll = finite_float(sample.get("roll"))
+        pitch = finite_float(sample.get("pitch"))
+        if roll is not None and pitch is not None:
+            if self.mount_baseline is None:
+                self.mount_baseline = (roll, pitch)
+            self.mount_delta_deg = math.sqrt((roll - self.mount_baseline[0]) ** 2 + (pitch - self.mount_baseline[1]) ** 2)
+
+        base = track.public_dict()
+        now = ts
+        base.update({
+            "ts": round(ts, 3),
+            "dt": round(dt, 3),
+            "cp_probability": round(float(self.last_cp.get("cp_probability", 0.0)), 4),
+            "map_run_length": round(float(self.last_cp.get("map_run_length", 0.0)), 2),
+            "cusum_alarm": bool(self.last_cusum.get("alarm", False)),
+            "cusum_statistic": round(float(self.last_cusum.get("statistic", 0.0)), 4),
+            "features_5s": window_metrics(self.filtered_rows, now, 5.0, self.expected_dt),
+            "features_10s": window_metrics(self.filtered_rows, now, 10.0, self.expected_dt),
+            "features_15s": window_metrics(self.filtered_rows, now, 15.0, self.expected_dt),
+            "mount_delta_deg": round(self.mount_delta_deg, 3),
+            "roll": round(roll, 3) if roll is not None else None,
+            "pitch": round(pitch, 3) if pitch is not None else None,
+        })
+        return base
+
+    def apply_calibration(self, calibration: Any) -> None:
+        """Apply empty-scene distance and attachment-attitude calibration.
+
+        Ratio scaling is a first-run geometric prior, not a replacement for human
+        validation. It makes the default thresholds move coherently across desk,
+        bed, and doorway installations with different empty-scene distances.
+        """
+        empty = float(getattr(calibration, "empty_distance_cm"))
+        roll = float(getattr(calibration, "roll_deg", 0.0))
+        pitch = float(getattr(calibration, "pitch_deg", 0.0))
+        self.mount_baseline = (roll, pitch)
+        if self.profile == "desk_copilot":
+            if "presence_max_cm" not in self.user_overrides:
+                self.cfg["presence_max_cm"] = max(35.0, empty * 0.60)
+            if "away_min_cm" not in self.user_overrides:
+                self.cfg["away_min_cm"] = max(float(self.cfg["presence_max_cm"]) + 10.0, empty * 0.80)
+            if "too_close_cm" not in self.user_overrides:
+                self.cfg["too_close_cm"] = max(15.0, empty * 0.23)
+        elif self.profile == "nightguard_backrest":
+            if "empty_distance_cm" not in self.user_overrides:
+                self.cfg["empty_distance_cm"] = empty
+            if "lying_distance_cm" not in self.user_overrides:
+                self.cfg["lying_distance_cm"] = empty * 0.70
+            if "situp_distance_cm" not in self.user_overrides:
+                self.cfg["situp_distance_cm"] = empty * 0.51
+        elif self.profile == "roompulse_doorway":
+            if "baseline_distance_cm" not in self.user_overrides:
+                self.cfg["baseline_distance_cm"] = empty
+            self.baseline_distance = empty
+
+    def reset_occupancy(self, count: int = 0) -> None:
+        """Operator-reset the signed doorway counter after a known mismatch.
+
+        This is intentionally explicit user sovereignty, not an automatic drift
+        correction pretending that the sensor can observe the room interior.
+        """
+        self.occupancy_count = max(0, int(count))
+        self.enter_count = int(self.occupancy_count)
+        self.exit_count = 0
+        self.count_mismatch_count = 0
+        self.occupancy_confidence = 0.62
+        self.vacancy_since = None
+
+    def update(self, sample: Dict[str, Any]) -> Dict[str, Any]:
+        self.events = []
+        base = self._base_update(sample)
+        if self.profile == "desk_copilot":
+            result = self._update_desk(base)
+        elif self.profile == "nightguard_backrest":
+            result = self._update_nightguard(base)
+        else:
+            result = self._update_roompulse(base)
+        result.update(base)
+        result["scenario"] = self.profile
+        result["state_age_seconds"] = round(self._state_age(float(base["ts"])), 2)
+        result["events"] = list(self.events)
+        return result
+
+    # ------------------------------------------------------------------ desk
+    def _update_desk(self, base: Dict[str, Any]) -> Dict[str, Any]:
+        ts = float(base["ts"])
+        dt = float(base["dt"])
+        distance = base.get("distance")
+        cfg = self.cfg
+        if distance is not None:
+            # Logistic range evidence. This is a calibrated proxy, not a body-pose posterior.
+            evidence = _sigmoid((float(cfg["presence_max_cm"]) - float(distance)) / 8.0)
+            if float(distance) >= float(cfg["away_min_cm"]):
+                evidence = min(evidence, 0.08)
+            alpha = _clamp(dt / max(0.1, float(cfg["presence_response_seconds"])), 0.03, 0.8)
+            self.presence_belief += alpha * (evidence - self.presence_belief)
+        else:
+            self.presence_belief += 0.03 * (0.5 - self.presence_belief)
+
+        close_candidate = False
+        if distance is not None:
+            threshold = float(cfg["too_close_cm"]) + (float(cfg["close_hysteresis_cm"]) if self.close_active else 0.0)
+            close_candidate = float(distance) <= threshold
+        if close_candidate:
+            self.close_seconds += dt
+        else:
+            self.close_seconds = 0.0
+        close_confirmed = self.close_seconds >= float(cfg["close_confirm_seconds"]) or (self.close_active and close_candidate)
+        self.close_active = close_confirmed
+
+        f15 = base["features_15s"]
+        f10 = base["features_10s"]
+        occupied = self.presence_belief >= 0.45
+        low_motion = f15["valid_ratio"] > 0.45 and f15["range"] <= float(cfg["sedentary_range_cm"])
+        if occupied and not close_confirmed and low_motion:
+            self.sedentary_seconds += dt
+        elif not occupied or f15["range"] > float(cfg["sedentary_range_cm"]) * 1.8 or close_confirmed:
+            self.sedentary_seconds = max(0.0, self.sedentary_seconds - dt * 2.0)
+
+        active_motion = f10["rms_delta"] >= float(cfg["active_rms_cm"]) or f10["range"] >= 4.0
+        mount_warning = self.mount_delta_deg >= float(cfg["mount_warn_deg"])
+
+        if mount_warning:
+            next_state = "mount_check"
+            reason = "attachment attitude changed beyond configured tolerance"
+        elif float(base["valid_ratio_10s"]) < 0.35:
+            next_state = "uncertain"
+            reason = "valid echo ratio too low for trustworthy desk-state inference"
+        elif self.presence_belief < 0.30:
+            next_state = "away"
+            reason = "range evidence inconsistent with a seated occupant"
+        elif close_confirmed:
+            next_state = "too_close"
+            reason = "confirmed close-range episode with hysteresis"
+        elif self.sedentary_seconds >= float(cfg["sedentary_seconds"]):
+            next_state = "sedentary"
+            reason = "low movement variability sustained beyond duration threshold"
+        elif occupied and active_motion:
+            next_state = "active_focus"
+            reason = "occupied with normal micro-movement"
+        elif occupied:
+            next_state = "present"
+            reason = "occupied with stable range evidence"
+        else:
+            next_state = "uncertain"
+            reason = "insufficient range evidence"
+        event = self._set_state(ts, next_state, reason)
+
+        confidence = _clamp(abs(self.presence_belief - 0.5) * 1.8 + 0.1, 0.15, 0.97)
+        if next_state in {"too_close", "sedentary", "mount_check"}:
+            confidence = _clamp(confidence + 0.12, 0.0, 0.98)
+        if base["valid_ratio_10s"] < 0.45:
+            confidence *= 0.55
+
+        if next_state == "away":
+            focus_score = 18.0
+        elif next_state == "mount_check":
+            focus_score = 35.0
+        elif next_state == "too_close":
+            focus_score = 58.0
+        elif next_state == "sedentary":
+            excess = min(1.0, max(0.0, (self.sedentary_seconds - float(cfg["sedentary_seconds"])) / max(1.0, float(cfg["sedentary_seconds"]))))
+            focus_score = 72.0 - 24.0 * excess
+        elif next_state == "active_focus":
+            focus_score = 88.0
+        elif next_state == "present":
+            focus_score = 94.0
+        else:
+            focus_score = 48.0
+        focus_score *= _clamp(0.72 + confidence * 0.28, 0.72, 1.0)
+
+        intervention = "none"
+        if next_state == "too_close":
+            intervention = "gentle_distance_nudge"
+        elif next_state == "sedentary":
+            intervention = "micro_break_prompt"
+        elif next_state == "mount_check":
+            intervention = "mount_self_check"
+
+        return {
+            "state": next_state,
+            "state_label": {
+                "away": "离开", "present": "在座", "active_focus": "活跃专注", "too_close": "距离过近",
+                "sedentary": "久坐", "mount_check": "安装自检", "uncertain": "不确定", "initializing": "初始化",
+            }.get(next_state, next_state),
+            "confidence": round(confidence, 3),
+            "score": round(focus_score, 1),
+            "focus_score": round(focus_score, 1),
+            "presence_belief": round(self.presence_belief, 3),
+            "close_seconds": round(self.close_seconds, 2),
+            "sedentary_seconds": round(self.sedentary_seconds, 1),
+            "risk_score": round(100.0 - focus_score, 1),
+            "intervention": intervention,
+            "event": event,
+        }
+
+    # --------------------------------------------------------------- nightguard
+    def _update_nightguard(self, base: Dict[str, Any]) -> Dict[str, Any]:
+        ts = float(base["ts"])
+        dt = float(base["dt"])
+        distance = base.get("distance")
+        cfg = self.cfg
+        f5 = base["features_5s"]
+        f10 = base["features_10s"]
+        f15 = base["features_15s"]
+        valid_ratio = float(base["valid_ratio_10s"])
+        moving = f5.get("residual_rms", 0.0) >= 0.48
+
+        if distance is not None:
+            empty_threshold = float(cfg["empty_distance_cm"]) - float(cfg["empty_margin_cm"])
+            situp_threshold = float(cfg["situp_distance_cm"]) + float(cfg["situp_margin_cm"])
+            near_empty = float(distance) >= empty_threshold
+            near_situp = float(distance) <= situp_threshold
+        else:
+            near_empty = False
+            near_situp = False
+
+        currently_occupied = distance is not None and not near_empty
+        if currently_occupied:
+            self.last_occupied_ts = ts
+            self.out_of_bed_latch = False
+
+        if valid_ratio < float(cfg["uncertain_valid_ratio"]):
+            next_state = "uncertain"
+            reason = "valid echo ratio too low for bed-state inference"
+        elif near_empty:
+            recently_occupied = self.last_occupied_ts is not None and (ts - self.last_occupied_ts) <= float(cfg["exit_window_seconds"])
+            if recently_occupied or self.out_of_bed_latch:
+                next_state = "out_of_bed"
+                self.out_of_bed_latch = True
+                reason = "bed remains empty after an occupied episode" if self.out_of_bed_latch else "occupied echo collapsed to empty-bed baseline within exit window"
+            else:
+                next_state = "empty_bed"
+                reason = "range matches empty-bed baseline"
+        elif near_situp:
+            next_state = "sit_up"
+            reason = "target moved toward ceiling-mounted sensor consistent with sitting up"
+        elif abs(float(f5.get("slope", 0.0))) >= 0.45 and float(base["cp_probability"]) >= 0.025:
+            next_state = "occupied_transition"
+            reason = "dominant range trend indicates enter/sit/exit transition rather than oscillatory movement"
+        elif moving:
+            next_state = "occupied_moving"
+            reason = "elevated detrended oscillation power"
+        else:
+            next_state = "occupied_quiet"
+            reason = "stable occupied range"
+        event = self._set_state(ts, next_state, reason)
+
+        movement_power = float(f10["movement_power"])
+        oscillatory_activity = _clamp((float(f5.get("residual_rms", 0.0)) / 2.2) * 100.0, 0.0, 100.0)
+        if next_state in {"occupied_quiet", "occupied_moving"}:
+            restlessness = oscillatory_activity
+        else:
+            # During enter/sit/exit transitions residual range motion is dominated by
+            # the level change itself. It is transition evidence, not restlessness.
+            # A confirmed sit-up is also not sleep restlessness; retain the same
+            # residual as postural instability/agitation evidence for risk scoring,
+            # but do not semantically mix it into the restlessness index.
+            restlessness = 0.0
+        postural_activity = oscillatory_activity if next_state == "sit_up" else 0.0
+        state_age = self._state_age(ts)
+        exit_risk = 0.0
+        if next_state == "sit_up":
+            exit_risk = 45.0 + min(35.0, state_age * 3.0) + min(20.0, postural_activity * 0.2)
+        elif next_state == "occupied_moving":
+            exit_risk = 22.0 + restlessness * 0.35 + float(base["cp_probability"]) * 20.0
+        elif next_state == "out_of_bed":
+            exit_risk = 88.0
+        elif next_state == "occupied_quiet":
+            exit_risk = 8.0 + restlessness * 0.1
+        elif next_state == "empty_bed":
+            exit_risk = 5.0
+        else:
+            exit_risk = 30.0
+        exit_risk = _clamp(exit_risk, 0.0, 100.0)
+
+        pitch = finite_float((base or {}).get("pitch"))
+        # _base_update intentionally does not copy attitude into output; derive it in update caller when available.
+        # Backrest delta is therefore calculated in _update_common_attitude below.
+        distance_to_lying = abs(float(distance) - float(cfg["lying_distance_cm"])) if distance is not None else 30.0
+        confidence = _clamp(0.92 - distance_to_lying / 90.0, 0.28, 0.94)
+        if valid_ratio < 0.6:
+            confidence *= 0.72
+        if next_state in {"sit_up", "out_of_bed"} and float(base["cp_probability"]) > 0.12:
+            confidence = min(0.97, confidence + 0.08)
+
+        pitch = finite_float(base.get("pitch"))
+        if pitch is not None and self.backrest_baseline_pitch is None and ts <= 10.0:
+            self.backrest_baseline_pitch = pitch
+        backrest_angle = (pitch - self.backrest_baseline_pitch) if pitch is not None and self.backrest_baseline_pitch is not None else None
+
+        intervention = "none"
+        if next_state == "sit_up" and state_age >= 3.0:
+            intervention = "watchful_waiting"
+        if next_state == "out_of_bed":
+            intervention = "caregiver_check_suggested"
+        elif next_state == "occupied_moving" and restlessness >= 55.0:
+            intervention = "restlessness_trend_flag"
+
+        return {
+            "state": next_state,
+            "state_label": {
+                "empty_bed": "空床", "occupied_quiet": "在床·安静", "occupied_moving": "在床·活动",
+                "sit_up": "坐起", "occupied_transition": "在床·转移", "out_of_bed": "离床", "uncertain": "不确定", "initializing": "初始化",
+            }.get(next_state, next_state),
+            "confidence": round(confidence, 3),
+            "score": round(100.0 - exit_risk, 1),
+            "safety_score": round(100.0 - exit_risk, 1),
+            "risk_score": round(exit_risk, 1),
+            "restlessness_index": round(restlessness, 1),
+            "postural_activity_index": round(postural_activity, 1),
+            "movement_power": round(movement_power, 3),
+            "residual_rms": round(float(f5.get("residual_rms", 0.0)), 3),
+            "backrest_angle_deg": round(backrest_angle, 2) if backrest_angle is not None else None,
+            "intervention": intervention,
+            "event": event,
+        }
+
+    # --------------------------------------------------------------- roompulse
+    def _update_roompulse(self, base: Dict[str, Any]) -> Dict[str, Any]:
+        ts = float(base["ts"])
+        cfg = self.cfg
+        distance = base.get("distance")
+        valid_distance = distance is not None and bool(base.get("valid"))
+        shape_distance = base.get("median_distance") if valid_distance else None
+        if shape_distance is None and valid_distance:
+            shape_distance = distance
+        if shape_distance is not None:
+            self.shape_rows.append((ts, float(shape_distance)))
+        trigger = float(cfg["trigger_depletion_cm"])
+        end_threshold = float(cfg["end_depletion_cm"])
+        event = None
+        crossing_event: Optional[Dict[str, Any]] = None
+
+        if valid_distance:
+            d = float(distance)
+            depletion = self.baseline_distance - d
+            if not self.crossing_active and depletion < trigger * 0.45:
+                adapt = float(cfg["baseline_adaptation"])
+                self.baseline_distance = (1.0 - adapt) * self.baseline_distance + adapt * d
+
+            if not self.crossing_active and depletion >= trigger:
+                self.crossing_active = True
+                self.crossing_start = ts
+                pretrigger = [(row_ts, row_d) for row_ts, row_d in list(self.shape_rows) if 0.0 <= ts - row_ts <= 2.0]
+                shape_now = float(shape_distance) if shape_distance is not None else d
+                self.crossing_rows = pretrigger + [(ts, shape_now)]
+                self.crossing_below_since = None
+            elif self.crossing_active:
+                self.crossing_rows.append((ts, float(shape_distance) if shape_distance is not None else d))
+                if depletion <= end_threshold:
+                    if self.crossing_below_since is None:
+                        self.crossing_below_since = ts
+                    if ts - self.crossing_below_since >= float(cfg["end_hold_seconds"]):
+                        crossing_event = self._complete_crossing(ts, "depletion_end")
+                else:
+                    self.crossing_below_since = None
+                if self.crossing_active and ts - self.crossing_start >= float(cfg["max_event_seconds"]):
+                    crossing_event = self._complete_crossing(ts, "max_duration")
+        elif self.crossing_active and ts - self.crossing_start >= float(cfg["max_event_seconds"]):
+            crossing_event = self._complete_crossing(ts, "validity_timeout")
+
+        if crossing_event:
+            event = crossing_event
+
+        vacancy_seconds = 0.0
+        if self.occupancy_count <= 0:
+            if self.vacancy_since is None:
+                self.vacancy_since = ts
+            vacancy_seconds = ts - self.vacancy_since
+        else:
+            self.vacancy_since = None
+
+        mount_warning = self.mount_delta_deg >= float(cfg.get("mount_warn_deg", 10.0))
+        if float(base["valid_ratio_10s"]) < 0.25:
+            next_state = "uncertain"
+            reason = "valid echo ratio too low for trustworthy occupancy inference"
+        elif mount_warning:
+            next_state = "mount_check"
+            reason = "doorway sensor attachment attitude changed beyond tolerance"
+        elif self.doorway_blocked:
+            next_state = "doorway_blocked"
+            reason = "sustained flat depletion indicates doorway obstruction or someone dwelling in the beam"
+        elif self.crossing_active:
+            next_state = "crossing"
+            reason = "range depletion exceeds doorway trigger"
+        elif self.occupancy_count > 0:
+            next_state = "occupied"
+            reason = "signed doorway count indicates occupied room"
+        elif vacancy_seconds < float(cfg["vacancy_setback_seconds"]):
+            next_state = "vacant_grace"
+            reason = "room empty but within energy setback delay"
+        else:
+            next_state = "vacant_setback"
+            reason = "vacancy duration exceeds energy setback delay"
+        transition = self._set_state(ts, next_state, reason)
+        if event is None:
+            event = transition
+
+        if self.occupancy_count > 0:
+            energy_mode = "comfort_active"
+        elif vacancy_seconds >= float(cfg["vacancy_setback_seconds"]):
+            energy_mode = "deep_setback"
+        else:
+            energy_mode = "grace_hold"
+
+        confidence = self.occupancy_confidence
+        if self.crossing_active:
+            confidence = min(0.95, confidence + 0.08)
+        if base["valid_ratio_10s"] < 0.45:
+            confidence *= 0.65
+        if next_state == "mount_check":
+            confidence *= 0.55
+        score = _clamp(100.0 * confidence, 0.0, 100.0)
+        control_evidence_ok = (
+            energy_mode == "deep_setback"
+            and not self.crossing_active
+            and next_state not in {"uncertain", "mount_check", "doorway_blocked"}
+            and self.count_mismatch_count == 0
+            and self.occupancy_confidence >= 0.5
+            and float(base["valid_ratio_10s"]) >= 0.45
+        )
+
+        return {
+            "state": next_state,
+            "state_label": {
+                "crossing": "门口穿越", "occupied": "房间占用", "vacant_grace": "空置宽限",
+                "vacant_setback": "节能 setback", "doorway_blocked": "门口遮挡/停留", "mount_check": "安装自检", "uncertain": "不确定", "initializing": "初始化",
+            }.get(next_state, next_state),
+            "confidence": round(_clamp(confidence, 0.05, 0.98), 3),
+            "score": round(score, 1),
+            "risk_score": round(100.0 - score, 1),
+            "baseline_distance": round(self.baseline_distance, 2),
+            "depletion_cm": round(self.baseline_distance - float(distance), 2) if distance is not None else None,
+            "enter_count": self.enter_count,
+            "exit_count": self.exit_count,
+            "occupancy_count": self.occupancy_count,
+            "occupancy_confidence": round(self.occupancy_confidence, 3),
+            "count_mismatch_count": self.count_mismatch_count,
+            "occupancy_count_trusted": self.count_mismatch_count == 0,
+            "vacancy_seconds": round(vacancy_seconds, 1),
+            "energy_mode": energy_mode,
+            "crossing_active": self.crossing_active,
+            "doorway_blocked": self.doorway_blocked,
+            "intervention": "energy_control_recommendation" if control_evidence_ok else "none",
+            "event": event,
+        }
+
+    def _complete_crossing(self, ts: float, termination: str) -> Optional[Dict[str, Any]]:
+        rows = list(self.crossing_rows)
+        self.crossing_active = False
+        self.crossing_below_since = None
+        # Trim pre-trigger baseline and end-hold samples before estimating shape
+        # features; otherwise the hold timer artificially moves the peak earlier.
+        active_indices = [idx for idx, (_ts, value) in enumerate(rows) if self.baseline_distance - value >= max(8.0, float(self.cfg["end_depletion_cm"]) * 0.8)]
+        if active_indices:
+            start_idx = max(0, active_indices[0] - 1)
+            end_idx = min(len(rows), active_indices[-1] + 2)
+            rows = rows[start_idx:end_idx]
+        duration = rows[-1][0] - rows[0][0] if len(rows) >= 2 else 0.0
+        if len(rows) < 4 or duration < float(self.cfg["min_event_seconds"]):
+            return None
+
+        values = [v for _ts, v in rows]
+        midpoint = len(rows) // 2
+        entry_slope = abs(_linear_slope(rows[:max(2, midpoint)]))
+        exit_slope = abs(_linear_slope(rows[max(1, midpoint):]))
+        denom = max(1e-6, entry_slope + exit_slope)
+        slope_asymmetry = (entry_slope - exit_slope) / denom
+        min_row = min(rows, key=lambda row: row[1])
+        peak_position = (min_row[0] - rows[0][0]) / max(1e-6, duration)
+        peak_asymmetry = _clamp((0.55 - peak_position) / 0.55, -1.0, 1.0)
+
+        # Geometry-specific waveform template matching. For an inward-tilted beam,
+        # entering produces a fast attack / slow release in depletion space, while
+        # exiting produces the reverse. Pearson correlation is scale invariant and
+        # more robust than threshold-crossing slopes under median-filter lag.
+        depletion_rows = [(row_ts, self.baseline_distance - value) for row_ts, value in rows]
+        depletion_values = [value for _ts, value in depletion_rows]
+        peak_depletion_wave = max(depletion_values)
+        waveform_span = max(depletion_values) - min(depletion_values) if depletion_values else 0.0
+        shape_quality = _clamp(waveform_span / max(8.0, peak_depletion_wave * 0.35), 0.0, 1.0)
+        significant = [idx for idx, (_ts, value) in enumerate(depletion_rows) if value >= peak_depletion_wave * 0.08]
+        template_margin = 0.0
+        corr_enter = 0.0
+        corr_exit = 0.0
+        if len(significant) >= 4:
+            t0 = depletion_rows[significant[0]][0]
+            t1 = depletion_rows[significant[-1]][0]
+            span = max(1e-6, t1 - t0)
+            observed: List[float] = []
+            enter_template: List[float] = []
+            exit_template: List[float] = []
+            for row_ts, value in depletion_rows[significant[0]:significant[-1] + 1]:
+                u = (row_ts - t0) / span
+                observed.append(value)
+                enter_template.append(_triangle_template(u, 0.30))
+                exit_template.append(_triangle_template(u, 0.70))
+            corr_enter = _pearson(observed, enter_template)
+            corr_exit = _pearson(observed, exit_template)
+            template_margin = corr_enter - corr_exit
+        if shape_quality < 0.25:
+            # A flat depletion segment is static obstruction/standing-in-beam
+            # evidence, not a traversing pulse. Tie-breaks such as "first equal
+            # minimum" otherwise manufacture a false enter direction.
+            slope_asymmetry = 0.0
+            peak_asymmetry = 0.0
+            template_margin = 0.0
+            corr_enter = 0.0
+            corr_exit = 0.0
+        asymmetry = _clamp(0.72 * template_margin + 0.18 * slope_asymmetry + 0.10 * peak_asymmetry, -1.0, 1.0)
+        if not bool(self.cfg.get("beam_tilted_inside", True)):
+            asymmetry = -asymmetry
+        direction_guess = "enter" if asymmetry >= 0.0 else "exit"
+        direction_strength = _clamp(abs(asymmetry) / 0.30, 0.0, 1.0)
+        quality = _clamp((duration / 2.5) * 0.45 + (len(rows) / 8.0) * 0.25 + direction_strength * 0.3, 0.0, 1.0)
+        quality *= 0.35 + 0.65 * shape_quality
+        direction_confidence = _clamp(0.35 + 0.62 * direction_strength * quality, 0.35, 0.93)
+        count_updated = direction_confidence >= float(self.cfg.get("min_direction_confidence", 0.55))
+        direction = direction_guess if count_updated else "ambiguous"
+
+        mismatch_now = False
+        if count_updated:
+            self.last_count_update_ts = ts
+            if direction == "enter":
+                self.enter_count += 1
+                self.occupancy_count += 1
+            else:
+                self.exit_count += 1
+                if self.occupancy_count > 0:
+                    self.occupancy_count -= 1
+                else:
+                    # An exit from an already-empty room means either an entry was
+                    # missed or this exit is false. Clamping without recording that
+                    # would hide signed-count drift.
+                    self.count_mismatch_count += 1
+                    mismatch_now = True
+        # Counting confidence decays with ambiguous events and hard count
+        # contradictions; it never pretends certainty.
+        ambiguity_penalty = 0.0 if count_updated else 0.16
+        mismatch_penalty = 0.20 * self.count_mismatch_count + (0.08 if mismatch_now else 0.0)
+        self.occupancy_confidence = _clamp(
+            0.45 + 0.5 * direction_confidence - ambiguity_penalty - mismatch_penalty - 0.04 * max(0, self.enter_count + self.exit_count - 1),
+            0.18 if self.count_mismatch_count else 0.3,
+            0.93,
+        )
+        if self.count_mismatch_count:
+            self.occupancy_confidence = min(self.occupancy_confidence, max(0.18, 0.38 - 0.06 * (self.count_mismatch_count - 1)))
+
+        peak_depletion = self.baseline_distance - min(values)
+        # A max-duration flat segment means the beam remained occluded/dwelled-in
+        # for the whole event window. Treat it as a blockage state rather than an
+        # endless sequence of crossings. Any later non-flat completion clears the latch.
+        self.doorway_blocked = bool(shape_quality < 0.25 and termination in {"max_duration", "validity_timeout"})
+        crossing = {
+            "type": "doorway_crossing",
+            "scenario": self.profile,
+            "ts": round(ts, 3),
+            "start_ts": round(rows[0][0], 3),
+            "duration_seconds": round(duration, 2),
+            "direction": direction,
+            "direction_guess": direction_guess,
+            "count_updated": bool(count_updated),
+            "direction_confidence": round(direction_confidence, 3),
+            "asymmetry": round(asymmetry, 3),
+            "slope_asymmetry": round(slope_asymmetry, 3),
+            "template_margin": round(template_margin, 3),
+            "template_corr_enter": round(corr_enter, 3),
+            "template_corr_exit": round(corr_exit, 3),
+            "peak_position": round(peak_position, 3),
+            "peak_asymmetry": round(peak_asymmetry, 3),
+            "entry_slope_cm_s": round(entry_slope, 2),
+            "exit_slope_cm_s": round(exit_slope, 2),
+            "min_distance_cm": round(min(values), 2),
+            "peak_depletion_cm": round(peak_depletion, 2),
+            "waveform_span_cm": round(waveform_span, 2),
+            "shape_quality": round(shape_quality, 3),
+            "static_obstruction_suspected": bool(shape_quality < 0.25),
+            "termination": termination,
+            "enter_count": self.enter_count,
+            "exit_count": self.exit_count,
+            "occupancy_count": self.occupancy_count,
+            "count_mismatch_count": self.count_mismatch_count,
+            "occupancy_count_trusted": self.count_mismatch_count == 0,
+        }
+        self.completed_crossings.append(crossing)
+        self.events.append(crossing)
+        return crossing

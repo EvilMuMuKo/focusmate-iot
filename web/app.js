@@ -45,12 +45,29 @@ function renderConnections(connections) {
   setPill($("pill-cloud"), mqtt.connected, mqtt.connected ? "云端 · 在线" : "云端 · 未连接");
 }
 
-function renderHero(analysis) {
+function renderHero(analysis, scenario) {
+  const hasScenario = scenario && scenario.state;
   const state = analysis.presence_state || "unknown";
-  $("state-label").textContent = presenceLabels[state] || state;
-  $("state-subtitle").textContent = presenceSubtitles[state] || "正在分析传感器输入。";
-  const score = Number(analysis.focus_score || 0);
-  $("score-value").textContent = analysis.focus_score === undefined ? "--" : Math.round(score);
+  const interventionLabels = {
+    none: "无需干预，继续观察。",
+    posture_prompt: "建议调整屏幕距离或坐姿。",
+    gentle_distance_nudge: "距离过近已持续确认，建议柔和后移。",
+    micro_break_prompt: "建议进行一次短暂微休息。",
+    mount_self_check: "传感器安装姿态异常，请检查固定和遮挡。",
+    watchful_waiting: "坐起状态持续，建议保持关注。",
+    caregiver_check: "建议照护者确认现场状态。",
+    caregiver_check_suggested: "检测到离床风险，建议照护者确认。",
+    restlessness_trend_flag: "夜间活动趋势升高，当前仅记录趋势。",
+    energy_control_recommendation: "建议执行照明/HVAC 节能控制。",
+  };
+  $("state-label").textContent = hasScenario ? (scenario.state_label || scenario.state) : (presenceLabels[state] || state);
+  const confidenceText = hasScenario && scenario.confidence !== undefined ? `置信度 ${Math.round(Number(scenario.confidence) * 100)}%。` : "";
+  $("state-subtitle").textContent = hasScenario
+    ? `${interventionLabels[scenario.intervention] || interventionLabels.none}${confidenceText}`
+    : (presenceSubtitles[state] || "正在分析传感器输入。");
+  const scoreValue = hasScenario ? scenario.score : analysis.focus_score;
+  const score = Number(scoreValue || 0);
+  $("score-value").textContent = scoreValue === undefined ? "--" : Math.round(score);
   $("score-ring").style.setProperty("--score", Math.max(0, Math.min(100, score)));
 }
 
@@ -86,6 +103,9 @@ function renderSystem(raw, snapshot) {
   $("uptime-value").textContent = `${Math.floor(uptime / 60)} 分 ${uptime % 60} 秒`;
   const errors = raw.errors ? Object.keys(raw.errors) : [];
   $("error-value").textContent = errors.length ? `${errors.length} 项` : "无";
+  const calibration = snapshot.calibration || {};
+  const calibrationLabels = { loaded: "已加载", capturing: "采集中", failed: "失败", not_calibrated: "未校准" };
+  $("calibration-value").textContent = calibrationLabels[calibration.status] || calibration.status || "--";
   const sampleTs = raw.sample_ts ? timeLabel(raw.sample_ts) : "--";
   $("sample-rate").textContent = `最后采样 ${sampleTs}`;
 }
@@ -181,6 +201,7 @@ function drawChart(series) {
 
   lineFor("filtered_distance", distanceY, "rgba(255,159,67,0.95)", 2.2);
   lineFor("focus_score", scoreY, "rgba(119,223,192,0.95)", 2.0);
+  lineFor("scenario_score", scoreY, "rgba(143,124,255,0.9)", 1.7);
 
   ctx.fillStyle = "rgba(141,153,174,0.85)";
   ctx.fillText("150cm", 6, pad.top + 4);
@@ -194,7 +215,7 @@ function render(snapshot) {
   const raw = snapshot.raw || {};
   const analysis = snapshot.analysis || {};
   renderConnections(snapshot.connections || {});
-  renderHero(analysis);
+  renderHero(analysis, snapshot.scenario || {});
   renderMetrics(raw, analysis);
   renderSystem(raw, snapshot);
   renderEvents(snapshot.events || []);
@@ -244,6 +265,13 @@ async function playHardwareMusic() {
   await sendControl($("music-button"), { action: "play_music" }, "已启动固定频率节奏版警告音");
 }
 
+async function startCalibration() {
+  const button = $("calibrate-button");
+  const ok = window.confirm("将进行 8 秒空场景校准。请确认超声视野内没有人体或目标物体，且传感器安装位置已经固定。继续？");
+  if (!ok) return;
+  await sendControl(button, { action: "start_calibration", duration_seconds: 8 }, "已开始 8 秒空场景校准");
+}
+
 async function previewMusic() {
   const button = $("preview-button");
   const result = $("control-result");
@@ -291,5 +319,6 @@ window.addEventListener("resize", () => {
 $("beep-button").addEventListener("click", beepTest);
 $("music-button").addEventListener("click", playHardwareMusic);
 $("preview-button").addEventListener("click", previewMusic);
+$("calibrate-button").addEventListener("click", startCalibration);
 pollState();
 window.setInterval(pollState, 1000);

@@ -28,6 +28,12 @@
   },
   "poll_interval_ms": 1000,
   "report_interval_ms": 2000,
+  "scenario": {
+    "profile": "desk_copilot",
+    "overrides": {},
+    "fast_distance": "auto",
+    "distance_poll_interval_ms": 250
+  },
   "thresholds": {
     "presence_max_cm": 90.0,
     "away_min_cm": 120.0,

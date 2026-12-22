@@ -52,6 +52,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
         if path == "/":
             self.path = "/index.html"
+        elif path == "/lab":
+            self.path = "/lab.html"
         super().do_GET()
 
     def do_POST(self) -> None:

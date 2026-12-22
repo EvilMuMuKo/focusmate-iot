@@ -187,6 +187,32 @@ class SerialGateway:
             if fields.get("key1") is not None:
                 target["key1"] = fields.get("key1")
 
+    def sample_distance_fast(self) -> Dict[str, Any]:
+        """Poll only the ultrasonic channel for high-rate doorway/event inference."""
+        sample: Dict[str, Any] = {
+            "sample_ts": time.time(),
+            "port": self.port,
+            "errors": {},
+            "query_latencies_ms": {},
+        }
+        try:
+            result = self.transact(cmd_get("DIST"), timeout=0.35)
+            sample["query_latencies_ms"]["distance"] = round(result.latency_ms, 2)
+            parsed = result.parsed
+            if parsed.get("kind") == "err":
+                sample["errors"]["distance"] = {"code": parsed.get("code"), "message": parsed.get("msg"), "raw": result.line}
+                sample["distance"] = None
+                sample["distance_error"] = parsed.get("msg") or "ERR"
+            elif parsed.get("kind") in {"ok", "data"}:
+                self._merge_fields(sample, parsed.get("type", ""), parsed.get("fields", {}))
+            else:
+                sample["errors"]["distance"] = {"message": "unparsed response", "raw": result.line}
+        except TimeoutError as exc:
+            sample["errors"]["distance"] = {"message": str(exc)}
+            sample["hard_failure_count"] = 1
+            raise
+        return sample
+
     def sample(self, include_motion: bool = True) -> Dict[str, Any]:
         """Poll one complete measurement frame.
 

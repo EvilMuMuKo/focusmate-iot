@@ -37,6 +37,8 @@
             <button id="beep-button" class="primary-button" type="button">蜂鸣器反馈测试</button>
             <button id="music-button" class="secondary-button" type="button">硬件警告音</button>
             <button id="preview-button" class="secondary-button" type="button">试听音高预览</button>
+            <button id="calibrate-button" class="secondary-button" type="button">空场景校准</button>
+            <a class="secondary-button" href="/lab">Scenario Lab</a>
             <span id="control-result" class="control-result" role="status"></span>
           </div>
         </div>
@@ -63,6 +65,7 @@
         <div class="legend">
           <span><i class="dot distance"></i>距离 cm</span>
           <span><i class="dot score"></i>Focus score</span>
+          <span><i class="dot scenario"></i>Scenario score</span>
         </div>
       </section>
 
@@ -117,6 +120,7 @@
           <div><dt>串口</dt><dd id="port-value">--</dd></div>
           <div><dt>设备编号</dt><dd id="device-number">--</dd></div>
           <div><dt>上报计数</dt><dd id="uptime-value">--</dd></div>
+          <div><dt>校准状态</dt><dd id="calibration-value">--</dd></div>
           <div><dt>传感器错误</dt><dd id="error-value">--</dd></div>
         </dl>
       </section>

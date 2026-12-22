@@ -18,12 +18,14 @@ class StateStore:
             "started_at": time.time(),
             "raw": {},
             "analysis": {},
+            "scenario": {},
             "connections": {
                 "serial": {"connected": False, "detail": "not_started"},
                 "mqtt": {"connected": False, "detail": "not_started"},
                 "cloud": {"device_id": "", "device_number": ""},
             },
             "config_public": {},
+            "calibration": {"status": "not_calibrated"},
         }
 
     def set_connection(self, name: str, connected: bool, detail: str = "", **extra: Any) -> None:
@@ -48,11 +50,17 @@ class StateStore:
         with self._lock:
             self._state["config_public"] = safe
 
-    def update_sample(self, sample: Dict[str, Any], analysis: Dict[str, Any]) -> None:
+    def set_calibration(self, calibration: Dict[str, Any]) -> None:
+        with self._lock:
+            self._state["calibration"] = copy.deepcopy(calibration or {"status": "not_calibrated"})
+            self._state["calibration"]["updated_at"] = time.time()
+
+    def update_sample(self, sample: Dict[str, Any], analysis: Dict[str, Any], scenario: Optional[Dict[str, Any]] = None) -> None:
         clean_sample = copy.deepcopy(sample)
         with self._lock:
             self._state["raw"] = clean_sample
             self._state["analysis"] = copy.deepcopy(analysis)
+            self._state["scenario"] = copy.deepcopy(scenario or {})
             self._series.append({
                 "ts": clean_sample.get("sample_ts", time.time()),
                 "distance": clean_sample.get("distance"),
@@ -61,6 +69,9 @@ class StateStore:
                 "pitch": clean_sample.get("pitch"),
                 "focus_score": analysis.get("focus_score"),
                 "presence_code": analysis.get("presence_code"),
+                "scenario_state": (scenario or {}).get("state"),
+                "scenario_confidence": (scenario or {}).get("confidence"),
+                "scenario_score": (scenario or {}).get("score"),
             })
 
     def add_event(self, level: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:

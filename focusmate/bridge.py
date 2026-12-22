@@ -24,9 +24,11 @@ from typing import Any, Dict, Optional
 from . import __version__
 from .analytics import FocusAnalyzer
 from .buzzer_music import BuzzerMusicPlayer, get_pattern, public_patterns
+from .calibration import CalibrationError, load_calibration, save_calibration, summarize_empty_scene
 from .dashboard import DashboardServer
 from .mqtt_gateway import ThingsPanelMqtt
 from .protocol import cmd_beep, cmd_reset, cmd_set_key_state, cmd_set_led, cmd_set_led_all
+from .scenario_engine import ScenarioEngine
 from .serial_gateway import SerialGateway, SerialGatewayError
 from .state_store import StateStore
 
@@ -62,6 +64,7 @@ def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]
 
 
 def load_config(path: Path) -> Dict[str, Any]:
+    path = Path(path)
     if not path.exists():
         return copy.deepcopy(DEFAULT_CONFIG)
     with path.open("r", encoding="utf-8") as fh:
@@ -97,6 +100,14 @@ class ControlRequest:
     response: Dict[str, Any] = field(default_factory=dict)
 
 
+def compute_loop_wait(now: float, next_poll: float, force_poll: bool = False) -> float:
+    """Return the bridge loop sleep that preserves high-rate frame deadlines."""
+    if force_poll:
+        return 0.01
+    wait_for = next_poll - float(now) if next_poll else 0.2
+    return max(0.01, min(0.2, wait_for))
+
+
 class FocusMateBridge:
     def __init__(self, config: Dict[str, Any], local_only: bool = False, no_dashboard: bool = False):
         self.config = config
@@ -122,8 +133,40 @@ class FocusMateBridge:
         self.stop_event = threading.Event()
         self.poll_interval_ms = clamp_int(config.get("poll_interval_ms"), 200, 60000, 1000)
         self.report_interval_ms = clamp_int(config.get("report_interval_ms"), 500, 60000, 2000)
+        scenario_cfg = config.get("scenario") or {}
+        scenario_profile = str(scenario_cfg.get("profile") or "desk_copilot")
+        try:
+            self.scenario_engine = ScenarioEngine(
+                scenario_profile,
+                overrides=scenario_cfg.get("overrides") or {},
+                expected_dt=max(0.2, self.poll_interval_ms / 1000.0),
+            )
+        except ValueError:
+            scenario_profile = "desk_copilot"
+            self.scenario_engine = ScenarioEngine(scenario_profile, expected_dt=max(0.2, self.poll_interval_ms / 1000.0))
+        self.scenario_profile = scenario_profile
+        fast_default = 1 if scenario_profile == "roompulse_doorway" else 0
+        fast_raw = scenario_cfg.get("fast_distance")
+        self.fast_distance_enabled = bool(fast_default if fast_raw is None or str(fast_raw).strip().lower() == "auto" else as_onoff(fast_raw, fast_default))
+        self.fast_distance_interval_ms = clamp_int(scenario_cfg.get("distance_poll_interval_ms"), 120, 2000, 250)
+        self.full_sample_interval_ms = max(float(self.poll_interval_ms), 800.0)
+        self._last_full_sample_at = 0.0
+        self._sample_cache: Dict[str, Any] = {}
+        frame_interval = self.fast_distance_interval_ms if self.fast_distance_enabled else self.poll_interval_ms
+        if self.fast_distance_enabled:
+            self.scenario_engine.expected_dt = max(0.1, frame_interval / 1000.0)
+        configured_calibration_path = config.get("calibration_path")
+        calibration_path = Path(str(configured_calibration_path or "calibration.%s.local.json" % scenario_profile)).expanduser()
+        if not calibration_path.is_absolute():
+            calibration_path = PROJECT_ROOT / calibration_path
+        self.calibration_path = calibration_path
+        self.calibration = load_calibration(self.calibration_path, profile=self.scenario_profile)
+        self._calibration_capture: Optional[Dict[str, Any]] = None
+        if self.calibration is not None:
+            self.scenario_engine.apply_calibration(self.calibration)
         self.last_sample: Dict[str, Any] = {}
         self.last_analysis: Dict[str, Any] = {}
+        self.last_scenario: Dict[str, Any] = {}
         self.device_uid = ""
         self.device_online = False
         self._serial_retry_at = 0.0
@@ -138,6 +181,7 @@ class FocusMateBridge:
         dev = config.get("device") or {}
         mqtt_cfg = config.get("mqtt") or {}
         self.state.set_cloud_identity(str(dev.get("platform_device_id") or ""), str(mqtt_cfg.get("device_number") or ""))
+        self.state.set_calibration(self._calibration_status())
 
     def _public_config(self) -> Dict[str, Any]:
         cfg = copy.deepcopy(self.config)
@@ -145,6 +189,46 @@ class FocusMateBridge:
             cfg["mqtt"].pop("username", None)
             cfg["mqtt"].pop("password", None)
         return cfg
+
+    def _calibration_status(self) -> Dict[str, Any]:
+        status: Dict[str, Any] = {"profile": self.scenario_profile, "status": "not_calibrated"}
+        if self.calibration is not None:
+            status.update(self.calibration.to_dict())
+            status["status"] = "loaded"
+        if self._calibration_capture is not None:
+            status["status"] = "capturing"
+            status["capture"] = {
+                "started_monotonic": round(float(self._calibration_capture.get("started") or 0.0), 3),
+                "duration_seconds": self._calibration_capture.get("duration"),
+                "sample_count": len(self._calibration_capture.get("samples") or []),
+            }
+        return status
+
+    def _capture_calibration_sample(self, sample: Dict[str, Any]) -> None:
+        capture = self._calibration_capture
+        if capture is None:
+            return
+        capture.setdefault("samples", []).append(copy.deepcopy(sample))
+        elapsed = time.monotonic() - float(capture.get("started") or time.monotonic())
+        if elapsed < float(capture.get("duration") or 8.0):
+            return
+        try:
+            calibration = summarize_empty_scene(self.scenario_profile, capture.get("samples") or [], float(capture.get("duration") or elapsed))
+            save_calibration(self.calibration_path, calibration)
+            self.calibration = calibration
+            self.scenario_engine.apply_calibration(calibration)
+            self._calibration_capture = None
+            self.state.set_calibration(self._calibration_status())
+            self.state.add_event("calibration", "Empty-scene calibration completed", calibration.to_dict())
+            if self.mqtt.connected:
+                self.mqtt.publish_attributes(self.build_attributes())
+        except CalibrationError as exc:
+            self._calibration_capture = None
+            failed = self._calibration_status()
+            failed["status"] = "failed"
+            failed["error"] = str(exc)
+            self.state.set_calibration(failed)
+            self.state.add_event("error", "Empty-scene calibration failed", {"error": str(exc)})
 
     def start_alert_music(self, reason: str = "manual", force: bool = False) -> bool:
         now = time.monotonic()
@@ -194,6 +278,10 @@ class FocusMateBridge:
             "led": ("set_led", {"led": payload.get("led"), "value": payload.get("on", payload.get("value", 0))}),
             "query": ("query_all", {}),
             "play_music": ("play_alert_music", {}),
+            "start_calibration": ("start_calibration", {"duration_seconds": payload.get("duration_seconds", payload.get("duration", 8))}),
+            "cancel_calibration": ("cancel_calibration", {}),
+            "calibration_status": ("calibration_status", {}),
+            "reset_occupancy": ("reset_occupancy", {"count": payload.get("count", 0)}),
         }
         if action not in mapping:
             return {"ok": False, "error": "unsupported_action", "supported": sorted(mapping)}
@@ -274,11 +362,40 @@ class FocusMateBridge:
             if self.mqtt.connected:
                 self.mqtt.publish_event("device_offline", {"uid": self.device_uid})
 
+    def _sample_fast_distance_frame(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        need_full = not self._sample_cache or (now - self._last_full_sample_at) >= self.full_sample_interval_ms / 1000.0
+        if need_full:
+            sample = self.serial.sample(include_motion=True)
+            self._last_full_sample_at = now
+            self._sample_cache = copy.deepcopy(sample)
+            return sample
+
+        fast = self.serial.sample_distance_fast()
+        sample = copy.deepcopy(self._sample_cache)
+        cached_errors = dict(sample.get("errors") or {})
+        cached_errors.pop("distance", None)
+        sample.update({
+            "sample_ts": fast.get("sample_ts", time.time()),
+            "distance": fast.get("distance"),
+            "errors": cached_errors,
+            "query_latencies_ms": dict(sample.get("query_latencies_ms") or {}),
+        })
+        sample["query_latencies_ms"]["distance"] = (fast.get("query_latencies_ms") or {}).get("distance")
+        if fast.get("distance_error"):
+            sample["distance_error"] = fast.get("distance_error")
+        else:
+            sample.pop("distance_error", None)
+        sample["errors"].update(fast.get("errors") or {})
+        sample["hard_failure_count"] = fast.get("hard_failure_count", 0)
+        sample["fast_distance_frame"] = True
+        return sample
+
     def _poll_once(self) -> bool:
         if not self._ensure_serial():
             return False
         try:
-            sample = self.serial.sample(include_motion=True)
+            sample = self._sample_fast_distance_frame() if self.fast_distance_enabled else self.serial.sample(include_motion=True)
         except Exception as exc:
             self.serial.close()
             self.state.set_connection("serial", False, "serial_error: %s" % exc)
@@ -298,12 +415,16 @@ class FocusMateBridge:
                 self.state.add_event("warning", "Connected MCU UID does not match cloud device_number", {"expected": expected, "actual": uid})
         online = bool(uid or sample.get("distance") is not None or sample.get("roll") is not None or sample.get("temperature") is not None)
         self._mark_sensor_online(online)
+        self._capture_calibration_sample(sample)
 
         analysis = self.analyzer.update(sample)
+        scenario_result = self.scenario_engine.update(sample)
         self.last_sample = sample
         self.last_analysis = analysis.public_dict()
-        self.state.update_sample(sample, self.last_analysis)
+        self.last_scenario = {key: value for key, value in scenario_result.items() if key != "events"}
+        self.state.update_sample(sample, self.last_analysis, self.last_scenario)
         self._publish_analysis_events(analysis)
+        self._publish_scenario_events(scenario_result)
         self._publish_edge_events(sample)
         return True
 
@@ -316,6 +437,18 @@ class FocusMateBridge:
                 self.mqtt.publish_event(method, params)
             if method == "distance_alarm" and params.get("state") == 1:
                 self.start_alert_music("distance_alarm", force=False)
+
+    def _publish_scenario_events(self, scenario_result: Dict[str, Any]) -> None:
+        for event in scenario_result.get("events") or []:
+            method = str(event.get("type") or "scenario_event")
+            params = {
+                key: value for key, value in event.items()
+                if key != "type" and isinstance(value, (str, int, float, bool))
+            }
+            params["profile"] = self.scenario_profile
+            self.state.add_event("scenario", method, params)
+            if self.mqtt.connected:
+                self.mqtt.publish_event(method, params)
 
     def _publish_edge_events(self, sample: Dict[str, Any]) -> None:
         for key, idx in (("key0", 0), ("key1", 1)):
@@ -357,6 +490,26 @@ class FocusMateBridge:
             if value is not None:
                 telemetry["led%d" % idx] = bool(value)
         telemetry["online"] = 1 if self.device_online else 0
+        telemetry["calibration_capturing"] = 1 if self._calibration_capture is not None else 0
+        if self.calibration is not None:
+            telemetry["calibration_empty_distance_cm"] = round(float(self.calibration.empty_distance_cm), 2)
+        scenario = self.last_scenario or {}
+        if scenario:
+            telemetry.update({
+                "scenario_profile": self.scenario_profile,
+                "scenario_state": scenario.get("state"),
+                "scenario_state_label": scenario.get("state_label"),
+                "scenario_confidence": scenario.get("confidence"),
+                "scenario_score": scenario.get("score"),
+                "scenario_risk_score": scenario.get("risk_score"),
+                "scenario_intervention": scenario.get("intervention"),
+                "scenario_cp_posterior": scenario.get("cp_probability"),
+            })
+            for key in ("presence_belief", "restlessness_index", "postural_activity_index", "backrest_angle_deg", "occupancy_count", "occupancy_confidence", "count_mismatch_count", "occupancy_count_trusted", "vacancy_seconds", "doorway_blocked"):
+                if scenario.get(key) is not None:
+                    telemetry["scenario_" + key] = scenario.get(key)
+            if scenario.get("energy_mode"):
+                telemetry["scenario_energy_mode"] = scenario.get("energy_mode")
         if analysis:
             telemetry.update({
                 "filtered_distance": analysis.get("filtered_distance"),
@@ -387,6 +540,10 @@ class FocusMateBridge:
             "alert_music_enabled": 1 if self.alert_music_enabled else 0,
             "alert_music_cooldown_seconds": float(self.alert_music_cooldown_seconds),
             "alert_music_pattern": self.alert_music_pattern_key,
+            "scenario_profile": self.scenario_profile,
+            "calibration_status": str((self._calibration_status() or {}).get("status") or "not_calibrated"),
+            "fast_distance_enabled": 1 if self.fast_distance_enabled else 0,
+            "distance_poll_interval_ms": int(self.fast_distance_interval_ms),
         }
 
     def _apply_led(self, number: int, on: bool) -> str:
@@ -423,7 +580,7 @@ class FocusMateBridge:
     def _execute_control(self, req: ControlRequest) -> Dict[str, Any]:
         method = req.method
         params = req.params or {}
-        if not self.serial.is_open and method not in ("query_all",):
+        if not self.serial.is_open and method not in ("query_all", "cancel_calibration", "calibration_status", "reset_occupancy"):
             raise SerialGatewayError("serial port is not connected")
 
         if req.kind == "attr_set":
@@ -504,6 +661,31 @@ class FocusMateBridge:
         if method == "set_poll_interval":
             self.poll_interval_ms = clamp_int(params.get("interval_ms", params.get("value")), 200, 60000, self.poll_interval_ms)
             return {"ok": True, "message": "poll_interval_ms=%d" % self.poll_interval_ms}
+        if method == "start_calibration":
+            if self._calibration_capture is not None:
+                return {"ok": False, "error": "CALIBRATION_ACTIVE", "message": "empty-scene calibration is already capturing"}
+            try:
+                duration = max(5.0, min(30.0, float(params.get("duration_seconds", 8.0))))
+            except Exception:
+                duration = 8.0
+            self._calibration_capture = {"started": time.monotonic(), "duration": duration, "samples": []}
+            self.state.set_calibration(self._calibration_status())
+            self.state.add_event("calibration", "Empty-scene calibration started", {"duration_seconds": duration, "profile": self.scenario_profile})
+            return {"ok": True, "message": "empty-scene calibration capturing for %.1fs" % duration}
+        if method == "cancel_calibration":
+            if self._calibration_capture is None:
+                return {"ok": True, "message": "no calibration capture active"}
+            self._calibration_capture = None
+            self.state.set_calibration(self._calibration_status())
+            self.state.add_event("calibration", "Empty-scene calibration cancelled", {"profile": self.scenario_profile})
+            return {"ok": True, "message": "calibration capture cancelled"}
+        if method == "reset_occupancy":
+            count = clamp_int(params.get("count", 0), 0, 20, 0)
+            self.scenario_engine.reset_occupancy(count)
+            self.state.add_event("control", "RoomPulse occupancy counter reset", {"count": count, "profile": self.scenario_profile})
+            return {"ok": True, "message": "occupancy counter reset to %d" % count, "occupancy_count": count}
+        if method == "calibration_status":
+            return {"ok": True, "calibration": self._calibration_status()}
         if self._apply_led_params(params):
             return {"ok": True, "message": "led parameters applied"}
         return {"ok": False, "error": "UNSUPPORTED_METHOD", "message": "unsupported: %s" % method}
@@ -559,7 +741,8 @@ class FocusMateBridge:
                 if self._force_poll or now >= next_poll:
                     self._force_poll = False
                     self._poll_once()
-                    next_poll = time.monotonic() + self.poll_interval_ms / 1000.0
+                    frame_interval_ms = self.fast_distance_interval_ms if self.fast_distance_enabled else self.poll_interval_ms
+                    next_poll = time.monotonic() + frame_interval_ms / 1000.0
 
                 mqtt_connected = self.mqtt.connected
                 if mqtt_connected != self._mqtt_was_connected:
@@ -577,8 +760,10 @@ class FocusMateBridge:
                         self._last_attr_report = time.monotonic()
                     next_report = time.monotonic() + self.report_interval_ms / 1000.0
 
-                elapsed = time.monotonic() - loop_start
-                self.stop_event.wait(max(0.03, min(0.2, 0.2 - elapsed)))
+                # Sleep until the next scheduled frame instead of using a fixed
+                # 200 ms tick. A fixed tick can just miss a 250 ms fast-distance
+                # deadline and turn the effective period into ~400 ms.
+                self.stop_event.wait(compute_loop_wait(time.monotonic(), next_poll, self._force_poll))
         except KeyboardInterrupt:
             pass
         finally:

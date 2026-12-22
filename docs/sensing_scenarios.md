@@ -1,7 +1,7 @@
 # FocusMate 传感器使用场景、前沿技术与数学模型研究
 
 日期：2026-12-22  
-状态：研究/设计基线；不是医疗、工业安全或生命救助认证结论。
+状态：研究/设计基线；不是医疗、工业安全或生命救助认证结论。三个已落地候选的实现档案见 `docs/candidates/`。
 
 ## 0. 核心结论
 
@@ -820,18 +820,28 @@ raw serial samples
 - 报告 false alarm rate 的置信区间，而不是只报单次准确率；
 - 引入 cost-sensitive evaluation：错过离床和误报久坐不能用同一权重。
 
-## 9. 当前仓库近期实现优先级
+## 9. 当前仓库实施快照与下一步优先级
 
-建议按下面顺序落地，不一开始追大模型：
+截至 2026-12-23，前面几项已经不是纯设想：
 
-1. **P0：安装自检与基线校准模式**：记录空场景 baseline、安装角、有效距离范围。
-2. **P0：鲁棒信号层**：Hampel + innovation gating + distance/velocity Kalman。
-3. **P1：HSMM presence/absence/sedentary**：替代当前简单阈值 + 延时的硬编码逻辑。
-4. **P1：事件层 CUSUM/BOCPD**：坐下、离开、穿越、异常突变。
-5. **P1：scenario profiles**：desk、bed、doorway、object 四套参数。
-6. **P2：离线训练管线**：窗口特征、标注格式、ROCKET baseline。
-7. **P2：conformal alert calibration**：把告警从“规则触发”升级为“有置信度的风险判断”。
-8. **P3：多节点/array abstraction**：协议和 analytics 先支持 `node_id` 维度，即使当前只有一个节点。
+- **已完成**：三点 median/Hampel 风格抑制、恒速 Kalman、innovation gating、persistent-transition recovery、valid-ratio dropout 计量。
+- **已完成**：run-length posterior / CUSUM 变点证据第一版；bounded tail 对齐有回归测试。
+- **已完成**：`desk_copilot / nightguard_backrest / roompulse_doorway` 三个 scenario profile 接入实时 bridge。
+- **已完成**：空场景安装校准，包含 median empty baseline、MAD 噪声、roll/pitch/yaw baseline；显式 overrides 优先。
+- **已完成**：RoomPulse 250 ms fast-distance 采样、方向低置信 abstention、signed-count mismatch/reset、deep-setback 控制许可门控。
+- **已完成**：真实标注 JSONL 采集器和离线 replay v1；默认真人数据不入库。
+- **已完成**：确定性 fixture、多 seed stress benchmark、Scenario Intelligence Lab 桌面/移动浏览器验证。
+
+下一步不再重复已实现基础设施，按下面顺序推进：
+
+1. **P0：真实数据证伪**：用采集/replay 工具跑 Desk、NightGuard、RoomPulse 的最小受控数据集；先把失败模式收集完整。
+2. **P0：安装方向标定向导**：尤其 RoomPulse enter/exit 模板符号和 Desk/NightGuard 距离 envelope。
+3. **P1：事件级 replay 指标**：crossing direction precision/recall、count drift/hour、sit-up/out-of-bed latency distribution，而不只 binary frame accuracy。
+4. **P1：HSMM/Bayesian duration layer**：替代仍偏启发式的 duration/state 规则。
+5. **P1：conformal/cost-aware alert calibration**：把告警从“规则触发”升级为“有置信度和代价约束的风险判断”。
+6. **P2：ROCKET/ridge baseline**：在真实标注数据足够后与传统滤波/规则模型比较。
+7. **P2：多节点 `node_id` 抽象**：协议和 analytics 先支持多节点，即使当前只有一个节点。
+8. **P3：毫米波/阵列升级验证**：只在单点超声被真实数据证明不足后投入，而不是先验堆硬件。
 
 ## 10. 参考文献与继续阅读
 

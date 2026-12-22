@@ -1,0 +1,462 @@
+# -*- coding: utf-8 -*-
+"""Deterministic scenario simulations and demo-catalog generation.
+
+The traces are not fake success stories: they include specular jumps, dropouts,
+transition ambiguity, compressed sedentary timing, and imperfect direction inference.
+They exist so algorithm changes can be regression-tested before touching hardware.
+"""
+from __future__ import annotations
+
+import json
+import math
+import random
+import statistics
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .scenario_engine import ScenarioEngine
+
+
+def _smoothstep(u: float) -> float:
+    u = max(0.0, min(1.0, u))
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _lerp(a: float, b: float, u: float) -> float:
+    return a + (b - a) * u
+
+
+def _measurement(rng: random.Random, nominal: float, sigma: float = 0.42, outlier_p: float = 0.012, dropout_p: float = 0.004) -> Optional[float]:
+    if rng.random() < dropout_p:
+        return None
+    value = nominal + rng.gauss(0.0, sigma)
+    if rng.random() < outlier_p:
+        # Specular reflection / edge alternation: a jump, not small Gaussian noise.
+        value += rng.choice([-1.0, 1.0]) * rng.uniform(14.0, 42.0)
+    return round(max(1.0, min(450.0, value)), 3)
+
+
+def _sample(ts: float, distance: Optional[float], roll: float, pitch: float, truth_state: str, truth_event: Optional[str] = None, temperature: float = 24.0) -> Dict[str, Any]:
+    return {
+        "ts": round(ts, 2),
+        "sample_ts": round(ts, 2),
+        "distance": distance,
+        "raw_distance": distance,
+        "roll": round(roll, 3),
+        "pitch": round(pitch, 3),
+        "yaw": 0.0,
+        "temperature": temperature,
+        "humidity": 46.0,
+        "truth_state": truth_state,
+        "truth_event": truth_event,
+    }
+
+
+def desk_nominal(t: float) -> Tuple[float, str]:
+    if t < 18.0:
+        return 150.0, "away"
+    if t < 24.0:
+        return _lerp(150.0, 68.0, _smoothstep((t - 18.0) / 6.0)), "transition_in"
+    if t < 58.0:
+        return 63.0 + 1.15 * math.sin(t * 0.55) + 0.35 * math.sin(t * 1.7), "present"
+    if t < 73.0:
+        return 32.5 + 0.35 * math.sin(t * 1.1), "too_close"
+    if t < 101.0:
+        return 63.5 + 1.25 * math.sin(t * 0.5) + 0.25 * math.sin(t * 1.9), "present"
+    if t < 146.0:
+        return 63.4 + 0.05 * math.sin(t * 0.4), "sedentary"
+    if t < 154.0:
+        return _lerp(68.0, 150.0, _smoothstep((t - 146.0) / 8.0)), "transition_out"
+    return 150.0, "away"
+
+
+def simulate_desk(dt: float = 0.5, duration: float = 210.0, seed: int = 7101, noise_scale: float = 1.0, dropout_scale: float = 1.0, outlier_scale: float = 1.0) -> Dict[str, Any]:
+    rng = random.Random(seed)
+    series: List[Dict[str, Any]] = []
+    truth_events = [
+        {"ts": 20.0, "type": "enter", "label": "回到座位"},
+        {"ts": 58.0, "type": "close_start", "label": "开始近距离用眼"},
+        {"ts": 73.0, "type": "close_end", "label": "距离恢复"},
+        {"ts": 101.0, "type": "sedentary_start", "label": "低活动时段开始"},
+        {"ts": 148.0, "type": "leave", "label": "离开座位"},
+    ]
+    n = int(duration / dt) + 1
+    for idx in range(n):
+        t = idx * dt
+        nominal, truth = desk_nominal(t)
+        # Small attachment drift remains below the warning threshold; a production
+        # self-check should separate this slow drift from a real tamper event.
+        roll = 1.2 + 0.35 * math.sin(t / 80.0)
+        pitch = -2.0 + (1.2 if 118.0 <= t < 124.0 else 0.0)
+        distance = _measurement(rng, nominal, sigma=0.36 * noise_scale, outlier_p=0.014 * outlier_scale, dropout_p=0.004 * dropout_scale)
+        event = next((e["type"] for e in truth_events if abs(e["ts"] - t) < dt * 0.5), None)
+        series.append(_sample(t, distance, roll, pitch, truth, event, temperature=24.2))
+    return {
+        "id": "desk_copilot",
+        "duration": duration,
+        "dt": dt,
+        "series": series,
+        "truth_events": truth_events,
+        "engine_overrides": {"sedentary_seconds": 34.0},
+        "time_compression_note": "演示将 45 分钟久坐压缩为 34 秒；真实部署阈值由配置控制。",
+    }
+
+
+def night_nominal(t: float) -> Tuple[float, str]:
+    if t < 15.0:
+        return 165.0, "empty_bed"
+    if t < 23.0:
+        return _lerp(165.0, 116.0, _smoothstep((t - 15.0) / 8.0)), "entering"
+    if t < 60.0:
+        return 116.0 + 0.45 * math.sin(t * 0.35), "occupied_quiet"
+    if t < 75.0:
+        return 116.0 + 3.2 * math.sin(t * 1.7) + 0.8 * math.sin(t * 4.1), "occupied_moving"
+    if t < 94.0:
+        return 116.2 + 0.35 * math.sin(t * 0.32), "occupied_quiet"
+    if t < 105.0:
+        return _lerp(116.0, 82.5, _smoothstep((t - 94.0) / 11.0)), "sit_up_transition"
+    if t < 111.0:
+        return 82.5 + 0.35 * math.sin(t * 0.8), "sit_up"
+    if t < 116.0:
+        return _lerp(82.5, 132.0, _smoothstep((t - 111.0) / 5.0)), "exit_transition"
+    if t < 121.0:
+        return _lerp(132.0, 165.0, _smoothstep((t - 116.0) / 5.0)), "exit_transition"
+    return 165.0, "empty_after_exit"
+
+
+def simulate_nightguard(dt: float = 0.5, duration: float = 180.0, seed: int = 9102, noise_scale: float = 1.0, dropout_scale: float = 1.0, outlier_scale: float = 1.0) -> Dict[str, Any]:
+    rng = random.Random(seed)
+    truth_events = [
+        {"ts": 17.0, "type": "enter_bed", "label": "上床"},
+        {"ts": 60.0, "type": "restlessness_start", "label": "活动增强"},
+        {"ts": 96.0, "type": "sit_up_start", "label": "开始坐起"},
+        {"ts": 116.0, "type": "exit_start", "label": "离床动作"},
+        {"ts": 121.0, "type": "out_of_bed", "label": "床面为空"},
+    ]
+    series: List[Dict[str, Any]] = []
+    n = int(duration / dt) + 1
+    for idx in range(n):
+        t = idx * dt
+        nominal, truth = night_nominal(t)
+        # Backrest raises from 28° to about 42° while the occupant sits up. This is
+        # attachment attitude, not a spine-angle estimate.
+        if t < 94.0:
+            pitch = 28.0
+        elif t < 106.0:
+            pitch = _lerp(28.0, 42.0, _smoothstep((t - 94.0) / 12.0))
+        else:
+            pitch = 42.0
+        roll = 0.8 + 0.2 * math.sin(t / 45.0)
+        distance = _measurement(rng, nominal, sigma=0.5 * noise_scale, outlier_p=0.011 * outlier_scale, dropout_p=0.006 * dropout_scale)
+        event = next((e["type"] for e in truth_events if abs(e["ts"] - t) < dt * 0.5), None)
+        series.append(_sample(t, distance, roll, pitch, truth, event, temperature=22.8))
+    return {
+        "id": "nightguard_backrest",
+        "duration": duration,
+        "dt": dt,
+        "series": series,
+        "truth_events": truth_events,
+        "engine_overrides": {},
+        "time_compression_note": "夜间演示压缩为 3 分钟；真实系统关注分钟/小时级趋势。",
+    }
+
+
+def _crossing_value(t: float, start: float, duration: float, depth: float, direction: str) -> float:
+    u = (t - start) / duration
+    if u < 0.0 or u > 1.0:
+        return 0.0
+    if direction == "enter":
+        attack, release = 0.30, 0.70
+    else:
+        attack, release = 0.70, 0.30
+    if u < attack:
+        shape = u / max(1e-6, attack)
+    else:
+        shape = max(0.0, 1.0 - (u - attack) / max(1e-6, release))
+    # Smooth the triangle cusp enough to resemble beam convolution rather than a synthetic step.
+    return depth * _smoothstep(max(0.0, min(1.0, shape)))
+
+
+def simulate_roompulse(dt: float = 0.5, duration: float = 230.0, seed: int = 8203, noise_scale: float = 1.0, dropout_scale: float = 1.0, outlier_scale: float = 1.0, crossing_speed: float = 1.0, baseline_drift_cm: float = 0.0) -> Dict[str, Any]:
+    rng = random.Random(seed)
+    speed = max(0.35, float(crossing_speed))
+    crossings = [
+        {"ts": 26.0, "duration": 5.3 / speed, "depth": 96.0, "direction": "enter", "label": "第 1 人进入"},
+        {"ts": 78.0, "duration": 4.9 / speed, "depth": 108.0, "direction": "enter", "label": "第 2 人进入"},
+        {"ts": 130.0, "duration": 5.2 / speed, "depth": 101.0, "direction": "exit", "label": "1 人离开"},
+        {"ts": 181.0, "duration": 5.0 / speed, "depth": 98.0, "direction": "exit", "label": "最后 1 人离开"},
+    ]
+    series: List[Dict[str, Any]] = []
+    n = int(duration / dt) + 1
+    for idx in range(n):
+        t = idx * dt
+        baseline = 210.0 + 0.25 * math.sin(t / 70.0) + float(baseline_drift_cm) * (t / max(1.0, duration))
+        depletion = sum(_crossing_value(t, c["ts"], c["duration"], c["depth"], c["direction"]) for c in crossings)
+        nominal = baseline - depletion
+        active = next((c for c in crossings if c["ts"] <= t <= c["ts"] + c["duration"]), None)
+        entries = sum(1 for c in crossings if c["direction"] == "enter" and c["ts"] + c["duration"] * 0.65 <= t)
+        exits = sum(1 for c in crossings if c["direction"] == "exit" and c["ts"] + c["duration"] * 0.65 <= t)
+        occupancy = max(0, entries - exits)
+        truth = "crossing_" + active["direction"] if active else ("occupied" if occupancy else "vacant")
+        distance = _measurement(rng, nominal, sigma=0.44 * noise_scale, outlier_p=0.009 * outlier_scale, dropout_p=0.004 * dropout_scale)
+        event = next(("crossing_start_" + c["direction"] for c in crossings if abs(c["ts"] - t) < dt * 0.5), None)
+        row = _sample(t, distance, 0.4, -3.0, truth, event, temperature=25.0)
+        row["truth_occupancy_count"] = occupancy
+        series.append(row)
+    return {
+        "id": "roompulse_doorway",
+        "duration": duration,
+        "dt": dt,
+        "series": series,
+        "truth_events": crossings,
+        "truth_crossings": crossings,
+        "engine_overrides": {"vacancy_setback_seconds": 30.0},
+        "time_compression_note": "门口事件为真实秒级尺度；演示将空置 setback 压缩为 30 秒，生产默认 180 秒。",
+    }
+
+
+def _round_dict(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return round(obj, 4)
+    if isinstance(obj, list):
+        return [_round_dict(item) for item in obj]
+    if isinstance(obj, dict):
+        return {key: _round_dict(value) for key, value in obj.items()}
+    return obj
+
+
+def compact_inference(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep the browser payload small while retaining explainability signals."""
+    common_keys = (
+        "ts", "state", "state_label", "confidence", "score", "focus_score", "safety_score", "risk_score", "intervention",
+        "raw_distance", "median_distance", "distance", "velocity", "variance", "innovation", "nis", "outlier", "valid",
+        "valid_ratio_10s", "cp_probability", "map_run_length", "cusum_alarm", "cusum_statistic", "mount_delta_deg",
+        "roll", "pitch", "state_age_seconds",
+        "presence_belief", "close_seconds", "sedentary_seconds",
+        "restlessness_index", "postural_activity_index", "movement_power", "residual_rms", "backrest_angle_deg",
+        "baseline_distance", "depletion_cm", "enter_count", "exit_count", "occupancy_count", "occupancy_confidence", "count_mismatch_count", "occupancy_count_trusted",
+        "vacancy_seconds", "energy_mode", "crossing_active", "doorway_blocked",
+    )
+    compact = {key: result[key] for key in common_keys if key in result}
+    # Flatten only the feature scalars used for explanation/debugging. Nested
+    # per-frame objects repeat key names hundreds of times and dominate payload size.
+    feature_map = {
+        "f5_residual_rms": ("features_5s", "residual_rms"),
+        "f5_slope": ("features_5s", "slope"),
+        "f10_range": ("features_10s", "range"),
+        "f10_rms_delta": ("features_10s", "rms_delta"),
+        "f10_movement_power": ("features_10s", "movement_power"),
+        "f15_range": ("features_15s", "range"),
+    }
+    for target, (feature_key, source_key) in feature_map.items():
+        source = result.get(feature_key) or {}
+        if source_key in source:
+            compact[target] = source[source_key]
+    return compact
+
+
+def run_engine(spec: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    engine = ScenarioEngine(spec["id"], overrides=spec.get("engine_overrides") or {}, expected_dt=spec["dt"])
+    outputs: List[Dict[str, Any]] = []
+    events: List[Dict[str, Any]] = []
+    for sample in spec["series"]:
+        result = engine.update(sample)
+        public = compact_inference(dict(result))
+        emitted = result.get("events", [])
+        outputs.append(_round_dict(public))
+        events.extend(copy for copy in emitted)
+    return outputs, events
+
+
+def evaluate_desk(spec: Dict[str, Any], outputs: List[Dict[str, Any]], events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    rows = spec["series"]
+    occupied_truth = {"present", "too_close", "sedentary"}
+    paired = [(row, out) for row, out in zip(rows, outputs) if row["truth_state"] in occupied_truth or row["truth_state"] == "away"]
+    correct = sum(1 for row, out in paired if (row["truth_state"] in occupied_truth) == (out["state"] not in {"away", "uncertain", "mount_check"}))
+    close_truth_start = next((row["ts"] for row in rows if row["truth_state"] == "too_close"), None)
+    close_detect_ts = next((out["ts"] for out in outputs if out["state"] == "too_close" and close_truth_start is not None and out["ts"] >= close_truth_start), None)
+    false_close = sum(1 for row, out in zip(rows, outputs) if out["state"] == "too_close" and row["truth_state"] != "too_close")
+    sedentary_events = sum(1 for e in events if e.get("state") == "sedentary")
+    return {
+        "presence_accuracy": round(correct / max(1, len(paired)), 3),
+        "close_latency_seconds": round(close_detect_ts - close_truth_start, 2) if close_detect_ts is not None and close_truth_start is not None else None,
+        "false_close_frames": false_close,
+        "sedentary_transition_events": sedentary_events,
+        "frames": len(outputs),
+    }
+
+
+def evaluate_nightguard(spec: Dict[str, Any], outputs: List[Dict[str, Any]], events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    rows = spec["series"]
+    truth_occupied = {"occupied_quiet", "occupied_moving", "sit_up", "sit_up_transition"}
+    pred_occupied = {"occupied_quiet", "occupied_moving", "occupied_transition", "sit_up"}
+    paired = [(row, out) for row, out in zip(rows, outputs) if row["truth_state"] in truth_occupied or row["truth_state"] in {"empty_bed", "empty_after_exit"}]
+    correct = sum(1 for row, out in paired if (row["truth_state"] in truth_occupied) == (out["state"] in pred_occupied))
+    exit_truth_start = next((row["ts"] for row in rows if row["truth_state"] == "empty_after_exit"), None)
+    exit_detect = next((out["ts"] for out in outputs if out["state"] == "out_of_bed"), None)
+    situp_detect = next((out["ts"] for out in outputs if out["state"] == "sit_up"), None)
+    signed_exit_offset = round(exit_detect - exit_truth_start, 2) if exit_detect is not None and exit_truth_start is not None else None
+    return {
+        "bed_occupancy_accuracy": round(correct / max(1, len(paired)), 3),
+        "exit_latency_seconds": max(0.0, signed_exit_offset) if signed_exit_offset is not None else None,
+        "exit_lead_seconds": max(0.0, -signed_exit_offset) if signed_exit_offset is not None else None,
+        "exit_signed_offset_seconds": signed_exit_offset,
+        "situp_detected": situp_detect is not None,
+        "situp_first_ts": situp_detect,
+        "restlessness_peak": max((out.get("restlessness_index", 0.0) for out in outputs), default=0.0),
+        "frames": len(outputs),
+    }
+
+
+def evaluate_roompulse(spec: Dict[str, Any], outputs: List[Dict[str, Any]], events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    truth = spec.get("truth_crossings") or []
+    detected = [e for e in events if e.get("type") == "doorway_crossing"]
+    direction_matches = 0
+    decision_count = 0
+    abstention_count = 0
+    latencies: List[float] = []
+    used = set()
+    for truth_event in truth:
+        candidates = sorted(detected, key=lambda e: abs(e.get("start_ts", 0.0) - truth_event["ts"]))
+        if candidates:
+            best = candidates[0]
+            if abs(best.get("start_ts", 0.0) - truth_event["ts"]) <= 2.0 and id(best) not in used:
+                used.add(id(best))
+                latencies.append(best.get("ts", 0.0) - truth_event["ts"])
+                if best.get("direction") == "ambiguous":
+                    abstention_count += 1
+                else:
+                    decision_count += 1
+                    if best.get("direction") == truth_event["direction"]:
+                        direction_matches += 1
+    final = outputs[-1] if outputs else {}
+    truth_final = 0
+    if truth:
+        entries = sum(1 for e in truth if e["direction"] == "enter")
+        exits = sum(1 for e in truth if e["direction"] == "exit")
+        truth_final = max(0, entries - exits)
+    occupancy_errors = [
+        abs(float(out.get("occupancy_count") or 0.0) - float(row.get("truth_occupancy_count") or 0.0))
+        for row, out in zip(spec.get("series") or [], outputs)
+        if row.get("truth_occupancy_count") is not None
+    ]
+    return {
+        "truth_crossing_count": len(truth),
+        "detected_crossing_count": len(detected),
+        "direction_decision_count": decision_count,
+        "direction_abstention_count": abstention_count,
+        "direction_abstention_rate": round(abstention_count / max(1, len(truth)), 3),
+        "direction_accuracy": round(direction_matches / max(1, decision_count), 3) if decision_count else None,
+        "final_occupancy_count": final.get("occupancy_count"),
+        "truth_final_occupancy_count": truth_final,
+        "final_occupancy_error": abs((final.get("occupancy_count") or 0) - truth_final),
+        "mean_abs_occupancy_error": round(statistics.fmean(occupancy_errors), 3) if occupancy_errors else None,
+        "max_abs_occupancy_error": round(max(occupancy_errors), 3) if occupancy_errors else None,
+        "mean_completion_latency_seconds": round(sum(latencies) / len(latencies), 2) if latencies else None,
+        "frames": len(outputs),
+    }
+
+
+SCENARIO_COPY: Dict[str, Dict[str, Any]] = {
+    "desk_copilot": {
+        "title": "FocusMate Desk Copilot",
+        "short_title": "Desk Copilot",
+        "subtitle": "隐私友好的桌面专注、距离与久坐闭环",
+        "accent": "#69d2ff",
+        "persona": "高强度知识工作者 / 学生",
+        "outcome": "减少近距离用眼和无意识久坐，同时不记录图像或声音。",
+        "chain": {
+            "demand": "桌面学习/办公人群普遍需要近距离用眼提醒、久坐打断和专注节律反馈；摄像头方案存在隐私与接受度阻力。",
+            "scene": "传感器固定于显示器下缘或桌面侧缘，波束覆盖胸前/座位区域；IMU 只测量安装载体姿态。",
+            "design": "非惩罚式 copilot：先静默可视化，再用柔和灯光/声音提示；所有状态带置信度和原因。",
+            "algorithm": "Hampel/中值预滤波 + 恒速 Kalman 距离/速度估计 + logistic range evidence + duration-aware occupancy/close/sedentary 状态层 + BOCPD/CUSUM 变点审计。",
+            "deployment": "本地 Python edge gateway → localhost dashboard / ThingsPanel MQTT；scenario.profile=desk_copilot。",
+            "monitoring": "presence accuracy、close latency、false close frames、valid echo ratio、mount delta、告警风暴率和用户 snooze 率。",
+        },
+    },
+    "nightguard_backrest": {
+        "title": "NightGuard Bed+Backrest",
+        "short_title": "NightGuard",
+        "subtitle": "在床趋势、restlessness、离床风险与靠背姿态感知",
+        "accent": "#b69cff",
+        "persona": "居家照护者 / 康养机构运营者",
+        "outcome": "提前发现坐起/离床风险和夜间活动趋势，不承诺确认跌倒或医疗诊断。",
+        "chain": {
+            "demand": "夜间离床是跌倒和照护响应的重要前置风险；家属需要趋势和预警，而非侵入式视频。",
+            "scene": "顶棚/床头侧装超声看向床面；传感板也可附着在靠背/床架上，IMU 直接测量被附着物姿态。",
+            "design": "分层告警：坐起先 watchful waiting，离床再 caregiver check；避免夜间误报扰民。",
+            "algorithm": "空床 baseline + robust range tracking + detrended residual restlessness/postural activity separation + BOCPD 变点 + duration-aware bed-state transitions + backrest attitude channel。",
+            "deployment": "边缘节点本地判断，云端只上传状态、风险分数和事件，不上传原始连续人体波形。",
+            "monitoring": "bed occupancy accuracy、exit lead/latency、sit-up recall、restlessness trend、夜间误报/漏报、传感器遮挡与 baseline drift。",
+        },
+    },
+    "roompulse_doorway": {
+        "title": "RoomPulse Doorway Energy",
+        "short_title": "RoomPulse",
+        "subtitle": "门口穿越计数、占用推断与照明/HVAC 节能闭环",
+        "accent": "#7ef0c1",
+        "persona": "空间运营者 / 家庭能源用户",
+        "outcome": "用隐私友好的占用计数减少空房间照明、空调和新风浪费。",
+        "chain": {
+            "demand": "建筑能耗中空房间过度照明/温控是普遍浪费；occupants 不愿接受摄像头式 occupancy sensing。",
+            "scene": "传感器安装于门框上方并略向室内倾斜；单节点可检测穿越，方向识别依赖安装几何和标定，不声称无条件可靠。",
+            "design": "先 recommendation mode，再 supervised control；展示 occupancy confidence 和手动 override。",
+            "algorithm": "250 ms fast-distance sampling + 空门洞 baseline adaptation + depletion event segmentation + waveform template correlation + confidence-aware/static-obstruction abstention + signed occupancy mismatch/reset + deep-setback gated vacancy policy。",
+            "deployment": "边缘节点输出 crossing/occupancy/energy_mode；执行器接入必须保留人工 override 与 failsafe。",
+            "monitoring": "crossing precision/recall、conditional direction accuracy、abstention rate、count mismatch/reset、signed count drift、occupancy error、节能 kWh、override rate。",
+        },
+    },
+}
+
+
+def build_catalog() -> Dict[str, Any]:
+    specs = [simulate_desk(), simulate_nightguard(), simulate_roompulse()]
+    scenarios: List[Dict[str, Any]] = []
+    for spec in specs:
+        outputs, events = run_engine(spec)
+        if spec["id"] == "desk_copilot":
+            metrics = evaluate_desk(spec, outputs, events)
+        elif spec["id"] == "nightguard_backrest":
+            metrics = evaluate_nightguard(spec, outputs, events)
+        else:
+            metrics = evaluate_roompulse(spec, outputs, events)
+        copy = dict(SCENARIO_COPY[spec["id"]])
+        scenarios.append({
+            **copy,
+            "id": spec["id"],
+            "duration": spec["duration"],
+            "dt": spec["dt"],
+            "series": spec["series"],
+            "inference": outputs,
+            "events": events,
+            "truth_events": spec["truth_events"],
+            "metrics": metrics,
+            "time_compression_note": spec["time_compression_note"],
+        })
+    return {
+        "schema_version": 1,
+        "generated_at": round(time.time(), 3),
+        "generator": "focusmate.simulation",
+        "semantic_boundary": "Ultrasonic range observes the nearest reflective surface in the beam; IMU observes the sensor attachment, not human joints.",
+        "scenarios": scenarios,
+    }
+
+
+def write_catalog(path: Path) -> Dict[str, Any]:
+    catalog = build_catalog()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(catalog, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return catalog
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    catalog = write_catalog(root / "web" / "data" / "scenario_demos.json")
+    for scenario in catalog["scenarios"]:
+        print("%s: %s" % (scenario["id"], json.dumps(scenario["metrics"], ensure_ascii=False, sort_keys=True)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
