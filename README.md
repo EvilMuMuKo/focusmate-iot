@@ -156,6 +156,10 @@ curl -s http://127.0.0.1:8787/api/health
 
 验收清单见 [docs/acceptance.md](docs/acceptance.md)。
 
+## 场景与算法研究
+
+传感器可观测性边界、17 类应用场景、超声/IMU 数学模型、前沿论文基线、实验验证路线和产品优先级见 [docs/sensing_scenarios.md](docs/sensing_scenarios.md)。核心原则：单点超声适合做隐私友好的 presence/距离/运动强度/穿越感知；IMU 用于传感器自身姿态与安装补偿，不把二者夸大为精确人体骨架姿态测量。
+
 ## 仓库安全规则
 
 - 不提交 `config.local.json`、API key、MQTT password、voucher、cookie 或云平台 secret。
