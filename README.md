@@ -213,7 +213,7 @@ node scripts/check_lab_browser.mjs --url http://127.0.0.1:8787/lab --out /tmp/fo
 node scripts/check_lab_browser.mjs --url http://127.0.0.1:8787/lab --out /tmp/focusmate-shots --width 390 --height 844
 ```
 
-当前回归 baseline：42/42 unit tests PASS；deterministic fixture 与 stress benchmark 数值见 [docs/candidates/README.md](docs/candidates/README.md)。这些是合成验证，不是真实人体/房间性能声明。
+当前回归 baseline：56/56 unit tests PASS；deterministic fixture 与 stress benchmark 数值见 [docs/candidates/README.md](docs/candidates/README.md)。这些是合成验证，不是真实人体/房间性能声明。
 
 ## 真实数据采集与离线 replay
 

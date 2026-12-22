@@ -151,6 +151,16 @@ count_updated = false
 
 `ambiguous` 事件仍是真实 crossing evidence，可用于 occupancy activity/审计，但不能假装知道方向。这个 abstention 机制比“每次硬猜然后累计错误”更符合能源控制风险。
 
+多人重叠现在也有一阶显式证据，而不是被当成普通单人波形硬分类。系统在 raw/filtered depletion 波形上寻找 peak–valley–peak 结构，输出：
+
+- `estimated_peak_count`；
+- `peak_valley_dip_cm`；
+- `secondary_peak_ratio`；
+- `multi_person_overlap_suspected`；
+- `overlap_blocked_count_update`。
+
+当前默认 `overlap_policy=abstain`：如果同向尾随两人合并成一个双峰事件，系统会标记 overlap 并拒绝计数，而不是把两人错算成一人或随机猜方向。这会故意产生 undercount——例如合成 tailgating case 的 final occupancy error 为 2——但在能源控制成本矩阵里，**可审计的保守缺计数**通常比错误 signed count 更容易被人工 correction/后续传感器补救。并排或反方向重叠仍可能在低频采样下不可分；这不是已解决问题，而是被显式暴露的语义边界。
+
 计数更新：
 
 ```text
@@ -201,6 +211,18 @@ act only if expected_saving > control_cost
 
 并用 override rate 作为策略是否过度激进的反馈。
 
+### 4.6 cost-aware 计数操作点校准
+
+仓库现在有 `focusmate.policy_calibration` 网格搜索工具，把方向置信度阈值 `min_direction_confidence` 与最小穿越深度 `min_peak_depletion_cm` 当作操作点，而不是拍脑袋常数。当前显式成本矩阵大致是：最终少/多计 1 人 cost 2.0，错误方向决策 1.5，漏检 0.5，matched abstention 0.25，count mismatch 1.0；validation cases 覆盖 nominal、高采样、高速穿越、噪声、浅折返、同向尾随、反向重叠。
+
+当前 2-seed synthetic validation 结果：
+
+- 默认操作点 `confidence=0.55 / peak=45 cm`：weighted cost `22.4949`；
+- 当前最优网格点 `confidence=0.70 / peak=45 cm`：weighted cost `19.8208`；
+- 结论只应被当作工程 prior：提高方向置信度阈值能减少错误 signed count 的代价，但会增加 abstention；真实阈值必须用 labeled replay 重新拟合。
+
+这不是“自动调参完成”。它是把成本、case weight、abstention 代价和 final occupancy error 放到同一个可审计框架里，避免用单个 accuracy 数字掩盖能源控制的真实风险。
+
 ## 5. 落地：实时链路与工程映射
 
 ### 5.1 采样率与串口调度
@@ -221,6 +243,15 @@ act only if expected_saving > control_cost
 
 结论：高频采样确实降低弃权率和事件期计数误差。但这仍是合成波形证据；真实人体步速、停顿、折返和多人重叠必须用标注采集验证。
 
+最新 overlap stress 进一步说明了采样率的边界价值：
+
+| adversarial case | dt | 关键结果 |
+|---|---:|---|
+| opposite-direction overlap | 0.5 s | conditional direction accuracy 0.500，final occupancy error 1；低频下反方向重叠仍可能错分 |
+| opposite-direction overlap | 0.25 s | conditional direction accuracy 1.000，final occupancy error 0，但 mean abstention 约 0.333；高采样让波形证据足够可分，同时仍保留诚实弃权 |
+| tailgating enter pair | 0.5/0.25 s | 检测为 1 个 merged overlap event，`overlap_blocked_count_update=true`，final occupancy error 2；这是保守弃权导致的 undercount，不是把双人伪装成可靠单人计数 |
+| shallow reversal | 0.5/0.25 s | final occupancy error 0；浅 depletion 折返不再被误算为完整穿越 |
+
 2026-12-23 实机 smoke 还暴露并修复了一个调度问题：固定 200 ms loop tick 会把名义 250 ms fast-distance 实际拖成约 400 ms。改为按下一次 deadline 睡眠后，STC32 实机 51 帧序列 median frame dt 约 `0.257 s`、max `0.265 s`。同一实机静态遮挡场景还暴露了 flat-waveform false enter，已通过 shape-quality abstention 修复；修复后实机状态稳定为 `doorway_blocked`，enter count 保持 0，control intervention 保持 none。这正是“实机 smoke 比合成 fixture 更重要”的原因。
 
 ### 5.2 当前代码映射
@@ -230,7 +261,10 @@ act only if expected_saving > control_cost
 | baseline/depletion | `ScenarioEngine._update_roompulse` | 已实现第一版 |
 | event segmentation | `ScenarioEngine._complete_crossing` | 已实现 |
 | direction template | `_triangle_template` + Pearson correlation | 已实现 |
+| overlap evidence | `estimate_depletion_peak_count` + overlap abstention | 已实现；只估计 multiplicity evidence，不声称可靠人数识别 |
+| orientation audit | `infer_beam_orientation` in replay | 已实现；用标注 enter/exit 的 signed template margin 给出安装方向建议 |
 | occupancy counter | `enter_count/exit_count/occupancy_count` + mismatch/reset | 已实现；空房 exit 不再静默 clamp |
+| policy calibration | `focusmate.policy_calibration` | 已实现 synthetic cost-aware grid search |
 | energy mode | `comfort_active/grace_hold/deep_setback` | 已实现 |
 | 实时 bridge | `focusmate/bridge.py` | 已接入；RoomPulse 默认 250 ms fast-distance |
 | 合成验证 | `simulate_roompulse` | 已实现 |
@@ -256,6 +290,8 @@ act only if expected_saving > control_cost
 - enter/exit 波形模板；
 - trigger/end depletion；
 - 多人/物体异常模板。
+
+离线 replay 现在能辅助波束方向标定：`infer_beam_orientation` 会匹配标注 enter/exit 与检测到的 crossing，排除 overlap/static obstruction/traversal-evidence 不合格样本后，检查 signed template margin 是否与 `beam_tilted_inside` 假设一致。输出包含 usable enter/exit pair count、agreement ratio、confidence 和 `suggested_beam_tilted_inside`。它只给 operator suggestion，不会自动改写安装参数；至少需要有 enter 和 exit 两类样本，不能只看一种方向。
 
 ### 5.4 上行数据契约
 

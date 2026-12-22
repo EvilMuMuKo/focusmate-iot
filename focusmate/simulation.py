@@ -71,6 +71,43 @@ def desk_nominal(t: float) -> Tuple[float, str]:
     return 150.0, "away"
 
 
+def simulate_desk_walkby(dt: float = 0.5, duration: float = 105.0, seed: int = 7401, noise_scale: float = 1.0, dropout_scale: float = 1.0, outlier_scale: float = 1.0) -> Dict[str, Any]:
+    """Brief passers-by near an empty desk should not become occupancy evidence."""
+    rng = random.Random(seed)
+    pulses = [
+        {"ts": 22.0, "duration": 4.0, "depth": 88.0},
+        {"ts": 58.0, "duration": 6.0, "depth": 92.0},
+    ]
+    series: List[Dict[str, Any]] = []
+    n = int(duration / dt) + 1
+    for idx in range(n):
+        t = idx * dt
+        depletion = 0.0
+        active = None
+        for pulse in pulses:
+            u = (t - pulse["ts"]) / pulse["duration"]
+            if 0.0 <= u <= 1.0:
+                attack, release = 0.30, 0.70
+                shape = u / attack if u < attack else max(0.0, 1.0 - (u - attack) / release)
+                value = pulse["depth"] * _smoothstep(max(0.0, min(1.0, shape)))
+                if value > depletion:
+                    depletion = value
+                    active = pulse
+        nominal = 150.0 - depletion
+        distance = _measurement(rng, nominal, sigma=0.36 * noise_scale, outlier_p=0.014 * outlier_scale, dropout_p=0.004 * dropout_scale)
+        truth = "walkby" if active else "away"
+        series.append(_sample(t, distance, 0.8, -1.6, truth, "walkby" if active and abs(active["ts"] - t) < dt * 0.5 else None, temperature=24.2))
+    return {
+        "id": "desk_copilot",
+        "duration": duration,
+        "dt": dt,
+        "series": series,
+        "truth_events": [],
+        "engine_overrides": {"sedentary_seconds": 34.0},
+        "scenario_note": "two brief passers-by near an empty desk; truth remains unoccupied",
+    }
+
+
 def simulate_desk(dt: float = 0.5, duration: float = 210.0, seed: int = 7101, noise_scale: float = 1.0, dropout_scale: float = 1.0, outlier_scale: float = 1.0) -> Dict[str, Any]:
     rng = random.Random(seed)
     series: List[Dict[str, Any]] = []
@@ -162,6 +199,77 @@ def simulate_nightguard(dt: float = 0.5, duration: float = 180.0, seed: int = 91
     }
 
 
+def simulate_nightguard_walkby(dt: float = 0.5, duration: float = 105.0, seed: int = 9401, noise_scale: float = 1.0, dropout_scale: float = 1.0, outlier_scale: float = 1.0) -> Dict[str, Any]:
+    """Caregiver-like bedside interactions on an initially empty bed.
+
+    Short non-empty echoes are occupancy candidates, but must not be promoted to
+    confirmed bed occupancy that later produces an out-of-bed alert.
+    """
+    rng = random.Random(seed)
+    pulses = [
+        {"ts": 24.0, "duration": 6.0, "depth": 78.0},
+        {"ts": 62.0, "duration": 8.0, "depth": 82.0},
+    ]
+    series: List[Dict[str, Any]] = []
+    n = int(duration / dt) + 1
+    for idx in range(n):
+        t = idx * dt
+        depletion = 0.0
+        active = None
+        for pulse in pulses:
+            u = (t - pulse["ts"]) / pulse["duration"]
+            if 0.0 <= u <= 1.0:
+                attack, release = 0.30, 0.70
+                shape = u / attack if u < attack else max(0.0, 1.0 - (u - attack) / release)
+                value = pulse["depth"] * _smoothstep(max(0.0, min(1.0, shape)))
+                if value > depletion:
+                    depletion = value
+                    active = pulse
+        distance = _measurement(rng, 165.0 - depletion, sigma=0.5 * noise_scale, outlier_p=0.011 * outlier_scale, dropout_p=0.006 * dropout_scale)
+        truth = "bedside_walkby" if active else "empty_bed"
+        series.append(_sample(t, distance, 0.7, 28.0, truth, "bedside_walkby" if active and abs(active["ts"] - t) < dt * 0.5 else None, temperature=22.8))
+    return {
+        "id": "nightguard_backrest",
+        "duration": duration,
+        "dt": dt,
+        "series": series,
+        "truth_events": [],
+        "engine_overrides": {},
+        "scenario_note": "brief caregiver/pass-by interactions beside an initially empty bed",
+    }
+
+
+def simulate_nightguard_beam_miss(dt: float = 0.5, duration: float = 88.0, seed: int = 9501, noise_scale: float = 1.0, dropout_scale: float = 1.0, outlier_scale: float = 1.0) -> Dict[str, Any]:
+    """A confirmed occupant briefly rolls out of the ultrasonic beam.
+
+    A sub-second/two-second beam miss must not be promoted to an out-of-bed alert.
+    """
+    rng = random.Random(seed)
+    series: List[Dict[str, Any]] = []
+    n = int(duration / dt) + 1
+    for idx in range(n):
+        t = idx * dt
+        if t < 10.0:
+            nominal, truth = 165.0, "empty_bed"
+        elif t < 18.0:
+            nominal, truth = _lerp(165.0, 116.0, _smoothstep((t - 10.0) / 8.0)), "entering"
+        else:
+            nominal, truth = 116.0 + 0.35 * math.sin(t * 0.35), "occupied_quiet"
+        if 42.0 <= t < 43.5:
+            nominal = 165.0
+        distance = _measurement(rng, nominal, sigma=0.45 * noise_scale, outlier_p=0.008 * outlier_scale, dropout_p=0.004 * dropout_scale)
+        series.append(_sample(t, distance, 0.8, 28.0, truth, "beam_miss" if abs(t - 42.0) < dt * 0.5 else None, temperature=22.8))
+    return {
+        "id": "nightguard_backrest",
+        "duration": duration,
+        "dt": dt,
+        "series": series,
+        "truth_events": [],
+        "engine_overrides": {},
+        "scenario_note": "confirmed occupant briefly rolls out of beam without leaving bed",
+    }
+
+
 def _crossing_value(t: float, start: float, duration: float, depth: float, direction: str) -> float:
     u = (t - start) / duration
     if u < 0.0 or u > 1.0:
@@ -178,30 +286,60 @@ def _crossing_value(t: float, start: float, duration: float, depth: float, direc
     return depth * _smoothstep(max(0.0, min(1.0, shape)))
 
 
-def simulate_roompulse(dt: float = 0.5, duration: float = 230.0, seed: int = 8203, noise_scale: float = 1.0, dropout_scale: float = 1.0, outlier_scale: float = 1.0, crossing_speed: float = 1.0, baseline_drift_cm: float = 0.0) -> Dict[str, Any]:
+def simulate_roompulse_custom(
+    waveform_events: List[Dict[str, Any]],
+    truth_crossings: Optional[List[Dict[str, Any]]] = None,
+    dt: float = 0.5,
+    duration: float = 230.0,
+    seed: int = 8203,
+    noise_scale: float = 1.0,
+    dropout_scale: float = 1.0,
+    outlier_scale: float = 1.0,
+    crossing_speed: float = 1.0,
+    baseline_drift_cm: float = 0.0,
+    initial_occupancy: int = 0,
+    composition: str = "max",
+    scenario_note: str = "",
+) -> Dict[str, Any]:
+    """Simulate doorway depletion with a nearest-reflector composition model.
+
+    Overlapping bodies do not add ultrasonic depletion linearly: the receiver is
+    dominated by the nearest strong reflector. `composition="max"` therefore uses
+    the maximum per-person depletion, while `sum` remains available as a legacy
+    stress perturbation.
+    """
     rng = random.Random(seed)
     speed = max(0.35, float(crossing_speed))
-    crossings = [
-        {"ts": 26.0, "duration": 5.3 / speed, "depth": 96.0, "direction": "enter", "label": "第 1 人进入"},
-        {"ts": 78.0, "duration": 4.9 / speed, "depth": 108.0, "direction": "enter", "label": "第 2 人进入"},
-        {"ts": 130.0, "duration": 5.2 / speed, "depth": 101.0, "direction": "exit", "label": "1 人离开"},
-        {"ts": 181.0, "duration": 5.0 / speed, "depth": 98.0, "direction": "exit", "label": "最后 1 人离开"},
-    ]
+    waves: List[Dict[str, Any]] = []
+    for item in waveform_events:
+        row = dict(item)
+        row["duration"] = float(row.get("duration", 5.0)) / speed
+        row["ts"] = float(row["ts"])
+        row["depth"] = float(row.get("depth", 100.0))
+        waves.append(row)
+    truth = [dict(item) for item in (truth_crossings if truth_crossings is not None else waves)]
+    for item in truth:
+        item["duration"] = float(item.get("duration", 5.0)) / speed
+        item["ts"] = float(item["ts"])
     series: List[Dict[str, Any]] = []
     n = int(duration / dt) + 1
     for idx in range(n):
         t = idx * dt
         baseline = 210.0 + 0.25 * math.sin(t / 70.0) + float(baseline_drift_cm) * (t / max(1.0, duration))
-        depletion = sum(_crossing_value(t, c["ts"], c["duration"], c["depth"], c["direction"]) for c in crossings)
+        values = [_crossing_value(t, c["ts"], c["duration"], c["depth"], c["direction"]) for c in waves]
+        if composition == "sum":
+            depletion = sum(values)
+        else:
+            depletion = max(values) if values else 0.0
         nominal = baseline - depletion
-        active = next((c for c in crossings if c["ts"] <= t <= c["ts"] + c["duration"]), None)
-        entries = sum(1 for c in crossings if c["direction"] == "enter" and c["ts"] + c["duration"] * 0.65 <= t)
-        exits = sum(1 for c in crossings if c["direction"] == "exit" and c["ts"] + c["duration"] * 0.65 <= t)
-        occupancy = max(0, entries - exits)
-        truth = "crossing_" + active["direction"] if active else ("occupied" if occupancy else "vacant")
+        active = next((c for c in waves if c["ts"] <= t <= c["ts"] + c["duration"]), None)
+        entries = sum(1 for c in truth if c["direction"] == "enter" and c["ts"] + c["duration"] * 0.65 <= t)
+        exits = sum(1 for c in truth if c["direction"] == "exit" and c["ts"] + c["duration"] * 0.65 <= t)
+        occupancy = max(0, int(initial_occupancy) + entries - exits)
+        truth_state = "crossing_" + active["direction"] if active else ("occupied" if occupancy else "vacant")
         distance = _measurement(rng, nominal, sigma=0.44 * noise_scale, outlier_p=0.009 * outlier_scale, dropout_p=0.004 * dropout_scale)
-        event = next(("crossing_start_" + c["direction"] for c in crossings if abs(c["ts"] - t) < dt * 0.5), None)
-        row = _sample(t, distance, 0.4, -3.0, truth, event, temperature=25.0)
+        event = next(("crossing_start_" + c["direction"] for c in truth if abs(c["ts"] - t) < dt * 0.5), None)
+        row = _sample(t, distance, 0.4, -3.0, truth_state, event, temperature=25.0)
         row["truth_occupancy_count"] = occupancy
         series.append(row)
     return {
@@ -209,11 +347,69 @@ def simulate_roompulse(dt: float = 0.5, duration: float = 230.0, seed: int = 820
         "duration": duration,
         "dt": dt,
         "series": series,
-        "truth_events": crossings,
-        "truth_crossings": crossings,
+        "truth_events": truth,
+        "truth_crossings": truth,
+        "initial_occupancy": int(initial_occupancy),
+        "composition": composition,
         "engine_overrides": {"vacancy_setback_seconds": 30.0},
         "time_compression_note": "门口事件为真实秒级尺度；演示将空置 setback 压缩为 30 秒，生产默认 180 秒。",
+        "scenario_note": scenario_note,
     }
+
+
+def simulate_roompulse(dt: float = 0.5, duration: float = 230.0, seed: int = 8203, noise_scale: float = 1.0, dropout_scale: float = 1.0, outlier_scale: float = 1.0, crossing_speed: float = 1.0, baseline_drift_cm: float = 0.0) -> Dict[str, Any]:
+    speed = max(0.35, float(crossing_speed))
+    crossings = [
+        {"ts": 26.0, "duration": 5.3 / speed, "depth": 96.0, "direction": "enter", "label": "第 1 人进入"},
+        {"ts": 78.0, "duration": 4.9 / speed, "depth": 108.0, "direction": "enter", "label": "第 2 人进入"},
+        {"ts": 130.0, "duration": 5.2 / speed, "depth": 101.0, "direction": "exit", "label": "1 人离开"},
+        {"ts": 181.0, "duration": 5.0 / speed, "depth": 98.0, "direction": "exit", "label": "最后 1 人离开"},
+    ]
+    return simulate_roompulse_custom(
+        crossings,
+        dt=dt,
+        duration=duration,
+        seed=seed,
+        noise_scale=noise_scale,
+        dropout_scale=dropout_scale,
+        outlier_scale=outlier_scale,
+        crossing_speed=1.0,
+        baseline_drift_cm=baseline_drift_cm,
+    )
+
+
+def simulate_roompulse_shallow_reversal(**kwargs: Any) -> Dict[str, Any]:
+    """A person enters the beam shallowly, turns around, and never crosses.
+
+    This is an observability trap: a deep symmetric reversal is indistinguishable
+    from a full crossing for one nearest-reflector range channel. The shallow case
+    should at least abstain from count updates because traversal evidence is weak.
+    """
+    waves = [{"ts": 52.0, "duration": 4.4, "depth": 42.0, "direction": "enter", "label": "浅层折返"}]
+    spec = simulate_roompulse_custom(waves, truth_crossings=[], duration=115.0, scenario_note="shallow reversal: no true occupancy change", **kwargs)
+    spec["expected_count_updates"] = 0
+    return spec
+
+
+def simulate_roompulse_tailgating(**kwargs: Any) -> Dict[str, Any]:
+    waves = [
+        {"ts": 42.0, "duration": 5.0, "depth": 98.0, "direction": "enter", "label": "尾随者 1"},
+        {"ts": 43.4, "duration": 5.1, "depth": 104.0, "direction": "enter", "label": "尾随者 2"},
+    ]
+    spec = simulate_roompulse_custom(waves, duration=105.0, scenario_note="same-direction tailgating overlap", **kwargs)
+    spec["expected_count_updates"] = 2
+    return spec
+
+
+def simulate_roompulse_opposite_overlap(**kwargs: Any) -> Dict[str, Any]:
+    waves = [
+        {"ts": 22.0, "duration": 5.0, "depth": 100.0, "direction": "enter", "label": "先进入 1 人"},
+        {"ts": 58.0, "duration": 5.0, "depth": 102.0, "direction": "exit", "label": "1 人离开"},
+        {"ts": 59.2, "duration": 5.0, "depth": 98.0, "direction": "enter", "label": "同时另 1 人进入"},
+    ]
+    spec = simulate_roompulse_custom(waves, duration=125.0, scenario_note="opposite-direction overlap near the doorway", **kwargs)
+    spec["expected_count_updates"] = 3
+    return spec
 
 
 def _round_dict(obj: Any) -> Any:
@@ -233,8 +429,9 @@ def compact_inference(result: Dict[str, Any]) -> Dict[str, Any]:
         "raw_distance", "median_distance", "distance", "velocity", "variance", "innovation", "nis", "outlier", "valid",
         "valid_ratio_10s", "cp_probability", "map_run_length", "cusum_alarm", "cusum_statistic", "mount_delta_deg",
         "roll", "pitch", "state_age_seconds",
-        "presence_belief", "close_seconds", "sedentary_seconds",
+        "presence_belief", "presence_confirmed", "presence_candidate_seconds", "away_candidate_seconds", "close_seconds", "sedentary_seconds",
         "restlessness_index", "postural_activity_index", "movement_power", "residual_rms", "backrest_angle_deg",
+        "bed_occupancy_confirmed", "occupied_candidate_seconds", "empty_candidate_seconds",
         "baseline_distance", "depletion_cm", "enter_count", "exit_count", "occupancy_count", "occupancy_confidence", "count_mismatch_count", "occupancy_count_trusted",
         "vacancy_seconds", "energy_mode", "crossing_active", "doorway_blocked",
     )
@@ -273,13 +470,25 @@ def evaluate_desk(spec: Dict[str, Any], outputs: List[Dict[str, Any]], events: L
     rows = spec["series"]
     occupied_truth = {"present", "too_close", "sedentary"}
     paired = [(row, out) for row, out in zip(rows, outputs) if row["truth_state"] in occupied_truth or row["truth_state"] == "away"]
+    abstain_states = {"uncertain", "initializing", "mount_check"}
+    decided = [(row, out) for row, out in paired if out["state"] not in abstain_states]
     correct = sum(1 for row, out in paired if (row["truth_state"] in occupied_truth) == (out["state"] not in {"away", "uncertain", "mount_check"}))
+    decided_correct = sum(1 for row, out in decided if (row["truth_state"] in occupied_truth) == (out["state"] != "away"))
     close_truth_start = next((row["ts"] for row in rows if row["truth_state"] == "too_close"), None)
     close_detect_ts = next((out["ts"] for out in outputs if out["state"] == "too_close" and close_truth_start is not None and out["ts"] >= close_truth_start), None)
     false_close = sum(1 for row, out in zip(rows, outputs) if out["state"] == "too_close" and row["truth_state"] != "too_close")
+    false_occupied = sum(
+        1
+        for row, out in zip(rows, outputs)
+        if row["truth_state"] in {"away", "walkby"} and out["state"] in {"present", "active_focus", "too_close", "sedentary"}
+    )
     sedentary_events = sum(1 for e in events if e.get("state") == "sedentary")
     return {
         "presence_accuracy": round(correct / max(1, len(paired)), 3),
+        "presence_decision_accuracy": round(decided_correct / max(1, len(decided)), 3),
+        "presence_coverage": round(len(decided) / max(1, len(paired)), 3),
+        "presence_abstained_frames": len(paired) - len(decided),
+        "false_occupied_frames": false_occupied,
         "close_latency_seconds": round(close_detect_ts - close_truth_start, 2) if close_detect_ts is not None and close_truth_start is not None else None,
         "false_close_frames": false_close,
         "sedentary_transition_events": sedentary_events,
@@ -292,13 +501,25 @@ def evaluate_nightguard(spec: Dict[str, Any], outputs: List[Dict[str, Any]], eve
     truth_occupied = {"occupied_quiet", "occupied_moving", "sit_up", "sit_up_transition"}
     pred_occupied = {"occupied_quiet", "occupied_moving", "occupied_transition", "sit_up"}
     paired = [(row, out) for row, out in zip(rows, outputs) if row["truth_state"] in truth_occupied or row["truth_state"] in {"empty_bed", "empty_after_exit"}]
+    abstain_states = {"uncertain", "initializing"}
+    decided = [(row, out) for row, out in paired if out["state"] not in abstain_states]
     correct = sum(1 for row, out in paired if (row["truth_state"] in truth_occupied) == (out["state"] in pred_occupied))
+    decided_correct = sum(1 for row, out in decided if (row["truth_state"] in truth_occupied) == (out["state"] in pred_occupied))
     exit_truth_start = next((row["ts"] for row in rows if row["truth_state"] == "empty_after_exit"), None)
     exit_detect = next((out["ts"] for out in outputs if out["state"] == "out_of_bed"), None)
     situp_detect = next((out["ts"] for out in outputs if out["state"] == "sit_up"), None)
     signed_exit_offset = round(exit_detect - exit_truth_start, 2) if exit_detect is not None and exit_truth_start is not None else None
+    false_exit_frames = sum(
+        1
+        for row, out in zip(rows, outputs)
+        if row["truth_state"] in {"empty_bed", "bedside_walkby", "occupied_quiet", "occupied_moving", "entering"} and out["state"] == "out_of_bed"
+    )
     return {
         "bed_occupancy_accuracy": round(correct / max(1, len(paired)), 3),
+        "bed_occupancy_decision_accuracy": round(decided_correct / max(1, len(decided)), 3),
+        "bed_occupancy_coverage": round(len(decided) / max(1, len(paired)), 3),
+        "bed_occupancy_abstained_frames": len(paired) - len(decided),
+        "false_exit_frames": false_exit_frames,
         "exit_latency_seconds": max(0.0, signed_exit_offset) if signed_exit_offset is not None else None,
         "exit_lead_seconds": max(0.0, -signed_exit_offset) if signed_exit_offset is not None else None,
         "exit_signed_offset_seconds": signed_exit_offset,
@@ -318,10 +539,13 @@ def evaluate_roompulse(spec: Dict[str, Any], outputs: List[Dict[str, Any]], even
     latencies: List[float] = []
     used = set()
     for truth_event in truth:
-        candidates = sorted(detected, key=lambda e: abs(e.get("start_ts", 0.0) - truth_event["ts"]))
+        candidates = sorted(
+            (e for e in detected if id(e) not in used),
+            key=lambda e: abs(e.get("start_ts", 0.0) - truth_event["ts"]),
+        )
         if candidates:
             best = candidates[0]
-            if abs(best.get("start_ts", 0.0) - truth_event["ts"]) <= 2.0 and id(best) not in used:
+            if abs(best.get("start_ts", 0.0) - truth_event["ts"]) <= 2.0:
                 used.add(id(best))
                 latencies.append(best.get("ts", 0.0) - truth_event["ts"])
                 if best.get("direction") == "ambiguous":
@@ -332,10 +556,21 @@ def evaluate_roompulse(spec: Dict[str, Any], outputs: List[Dict[str, Any]], even
                         direction_matches += 1
     final = outputs[-1] if outputs else {}
     truth_final = 0
-    if truth:
+    if spec.get("series") and spec["series"][-1].get("truth_occupancy_count") is not None:
+        truth_final = int(spec["series"][-1].get("truth_occupancy_count") or 0)
+    elif truth:
         entries = sum(1 for e in truth if e["direction"] == "enter")
         exits = sum(1 for e in truth if e["direction"] == "exit")
-        truth_final = max(0, entries - exits)
+        truth_final = max(0, int(spec.get("initial_occupancy") or 0) + entries - exits)
+    unmatched_detected = [e for e in detected if id(e) not in used]
+    false_count_updating = sum(1 for e in unmatched_detected if e.get("count_updated"))
+    unmatched_ambiguous = sum(1 for e in unmatched_detected if e.get("direction") == "ambiguous")
+    wrong_direction_decisions = max(0, decision_count - direction_matches)
+    truth_miss_count = max(0, len(truth) - len(used))
+    count_updating = sum(1 for e in detected if e.get("count_updated"))
+    overlap_suspected = sum(1 for e in detected if e.get("multi_person_overlap_suspected"))
+    overlap_blocked = sum(1 for e in detected if e.get("overlap_blocked_count_update"))
+    static_obstruction = sum(1 for e in detected if e.get("static_obstruction_suspected"))
     occupancy_errors = [
         abs(float(out.get("occupancy_count") or 0.0) - float(row.get("truth_occupancy_count") or 0.0))
         for row, out in zip(spec.get("series") or [], outputs)
@@ -344,11 +579,26 @@ def evaluate_roompulse(spec: Dict[str, Any], outputs: List[Dict[str, Any]], even
     return {
         "truth_crossing_count": len(truth),
         "detected_crossing_count": len(detected),
+        # A waveform event that correctly abstains is not a false count. The
+        # operationally harmful false positive is an unmatched event that still
+        # updates the signed occupancy counter.
+        "false_crossing_count": false_count_updating,
+        "unmatched_crossing_count": len(unmatched_detected),
+        "unmatched_ambiguous_crossing_count": unmatched_ambiguous,
+        "truth_miss_count": truth_miss_count,
+        "wrong_direction_decisions": wrong_direction_decisions,
+        "count_updating_crossing_count": count_updating,
+        "overlap_suspected_count": overlap_suspected,
+        "overlap_blocked_count": overlap_blocked,
+        "static_obstruction_count": static_obstruction,
+        "expected_count_updates": spec.get("expected_count_updates"),
+        "count_update_error": abs(count_updating - int(spec["expected_count_updates"])) if spec.get("expected_count_updates") is not None else None,
         "direction_decision_count": decision_count,
         "direction_abstention_count": abstention_count,
         "direction_abstention_rate": round(abstention_count / max(1, len(truth)), 3),
         "direction_accuracy": round(direction_matches / max(1, decision_count), 3) if decision_count else None,
         "final_occupancy_count": final.get("occupancy_count"),
+        "final_count_mismatch_count": final.get("count_mismatch_count"),
         "truth_final_occupancy_count": truth_final,
         "final_occupancy_error": abs((final.get("occupancy_count") or 0) - truth_final),
         "mean_abs_occupancy_error": round(statistics.fmean(occupancy_errors), 3) if occupancy_errors else None,

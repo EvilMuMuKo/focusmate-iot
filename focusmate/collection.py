@@ -58,6 +58,11 @@ def parse_label_list(text: str) -> List[str]:
     return labels
 
 
+def is_momentary_event_label(label: str) -> bool:
+    """Event-suffix labels annotate a point in time rather than a state interval."""
+    return str(label or "").strip().lower().replace("-", "_").replace(" ", "_").endswith("_event")
+
+
 class TerminalKeyReader:
     """Minimal nonblocking single-key reader for macOS/Linux terminals."""
 
@@ -162,9 +167,13 @@ def collect(args: argparse.Namespace) -> int:
                 elif key.isdigit() and labels:
                     index = int(key) - 1
                     if 0 <= index < len(labels):
-                        current_label = labels[index]
-                        write_jsonl(fh, {"type": "label_event", "ts": time.time(), "elapsed_seconds": round(elapsed, 3), "label": current_label, "source": "operator_key"})
-                        print("\nlabel -> %s at %.1fs" % (current_label, elapsed))
+                        selected_label = labels[index]
+                        write_jsonl(fh, {"type": "label_event", "ts": time.time(), "elapsed_seconds": round(elapsed, 3), "label": selected_label, "source": "operator_key"})
+                        if is_momentary_event_label(selected_label):
+                            print("\nevent marker -> %s at %.1fs (state label remains %s)" % (selected_label, elapsed, current_label))
+                        else:
+                            current_label = selected_label
+                            print("\nlabel -> %s at %.1fs" % (current_label, elapsed))
             if schedule:
                 scheduled = label_at(schedule, elapsed, current_label)
                 if scheduled != last_label:

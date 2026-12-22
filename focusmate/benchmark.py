@@ -21,8 +21,14 @@ from .simulation import (
     evaluate_roompulse,
     run_engine,
     simulate_desk,
+    simulate_desk_walkby,
     simulate_nightguard,
+    simulate_nightguard_beam_miss,
+    simulate_nightguard_walkby,
     simulate_roompulse,
+    simulate_roompulse_opposite_overlap,
+    simulate_roompulse_shallow_reversal,
+    simulate_roompulse_tailgating,
 )
 
 
@@ -37,7 +43,9 @@ def inject_dropout_bursts(spec: Dict[str, Any], period_seconds: float = 37.0, wi
     return stressed
 
 
-def _simulate(scenario_id: str, seed: int, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+def _simulate(scenario_id: str, seed: int, kwargs: Dict[str, Any], factory: Any = None) -> Dict[str, Any]:
+    if factory is not None:
+        return factory(seed=seed, **kwargs)
     if scenario_id == "desk_copilot":
         return simulate_desk(seed=seed, **kwargs)
     if scenario_id == "nightguard_backrest":
@@ -62,12 +70,15 @@ def _case_specs() -> Dict[str, List[Dict[str, Any]]]:
             {"case": "high_noise_outliers", "kwargs": {"noise_scale": 1.8, "outlier_scale": 2.0}},
             {"case": "dropout_bursts", "kwargs": {}, "dropout_bursts": True},
             {"case": "noise_plus_dropout_bursts", "kwargs": {"noise_scale": 1.6, "outlier_scale": 1.6}, "dropout_bursts": True},
+            {"case": "brief_passerbys", "kwargs": {}, "factory": simulate_desk_walkby},
         ],
         "nightguard_backrest": [
             {"case": "nominal", "kwargs": {}},
             {"case": "high_noise_outliers", "kwargs": {"noise_scale": 1.8, "outlier_scale": 2.0}},
             {"case": "dropout_bursts", "kwargs": {}, "dropout_bursts": True},
             {"case": "noise_plus_dropout_bursts", "kwargs": {"noise_scale": 1.6, "outlier_scale": 1.6}, "dropout_bursts": True},
+            {"case": "bedside_walkbys", "kwargs": {}, "factory": simulate_nightguard_walkby},
+            {"case": "brief_beam_miss", "kwargs": {}, "factory": simulate_nightguard_beam_miss},
         ],
         "roompulse_doorway": [
             {"case": "nominal", "kwargs": {}},
@@ -77,6 +88,12 @@ def _case_specs() -> Dict[str, List[Dict[str, Any]]]:
             {"case": "slow_crossing", "kwargs": {"crossing_speed": 0.65}},
             {"case": "baseline_drift", "kwargs": {"baseline_drift_cm": 8.0}},
             {"case": "dropout_bursts", "kwargs": {}, "dropout_bursts": True},
+            {"case": "shallow_reversal", "kwargs": {}, "factory": simulate_roompulse_shallow_reversal},
+            {"case": "shallow_reversal_high_rate", "kwargs": {"dt": 0.25}, "factory": simulate_roompulse_shallow_reversal},
+            {"case": "tailgating_enter_pair", "kwargs": {}, "factory": simulate_roompulse_tailgating},
+            {"case": "tailgating_enter_pair_high_rate", "kwargs": {"dt": 0.25}, "factory": simulate_roompulse_tailgating},
+            {"case": "opposite_direction_overlap", "kwargs": {}, "factory": simulate_roompulse_opposite_overlap},
+            {"case": "opposite_direction_overlap_high_rate", "kwargs": {"dt": 0.25}, "factory": simulate_roompulse_opposite_overlap},
         ],
     }
 
@@ -120,7 +137,7 @@ def run_benchmark(seeds: Optional[List[int]] = None) -> Dict[str, Any]:
             rows: List[Dict[str, Any]] = []
             for offset, seed_suffix in enumerate(seeds):
                 seed = base_seed + seed_suffix
-                spec = _simulate(scenario_id, seed, case.get("kwargs") or {})
+                spec = _simulate(scenario_id, seed, case.get("kwargs") or {}, factory=case.get("factory"))
                 if case.get("dropout_bursts"):
                     spec = inject_dropout_bursts(spec, phase_seconds=11.0 + offset * 3.0)
                 outputs, events = run_engine(spec)

@@ -182,6 +182,8 @@ e_t = sigmoid((presence_max - r_t) / scale)
 
 然后以一阶时间常数更新 `presence_belief`。这不是人体存在真 posterior；它是可解释 proxy，必须用真实数据重新标定。
 
+当前实现已经不把这个 EMA 直接当作占用状态：它还要经过一个**持续时间确认层**。`presence_belief ≥ 0.52` 时累积 contiguous presence candidate，达到 `presence_confirm_seconds`（默认 4 s）后才进入 confirmed occupancy；`presence_belief ≤ 0.28` 时累积 away candidate，达到 `away_confirm_seconds`（默认 3 s）后才确认离开。candidate timer 会在略高于确认阈值处截顶，避免长时间在座后遗留一个“永不清零”的积分器。效果是：路人短暂经过会形成 `uncertain` 证据，但不会被提升为在座；真正入座通常只付出约 4 秒的确认延迟。
+
 close episode 使用阈值 + 滞后 + 持续时间确认：
 
 ```text
@@ -310,14 +312,25 @@ PYTHONPATH=. ./.venv/bin/python -m focusmate.replay annotations/desk_trial01.jso
 
 当前确定性 fixture：
 
-- presence accuracy：`1.000`；
+- strict presence accuracy：`0.982`；
+- decision-only presence accuracy：`1.000`，coverage：`0.980`（`uncertain` 帧不计入 decision accuracy）；
 - close latency：`2.0 s`；
 - false close frames：`2`；
+- false occupied frames：`0`；
 - sedentary transition events：`1`。
 
-限制：这是单一人造噪声模型、压缩时间尺度、理想安装几何下的 regression fixture。它证明“实现能按预期跑通”，不证明真实性能。
+这里的 strict accuracy 把 transition 边界的语义错配也算进去；decision-only accuracy 则回答“系统一旦给出占用/离开判断时有多可靠”。两者必须和 coverage 一起报告，不能只看一个漂亮数字。
 
-当前 3-seed synthetic stress benchmark 中，nominal、高噪声+outlier、dropout bursts、noise+dropout 四类用例的 presence accuracy mean/min/max 均为 `1.000`，false close frames 均为 `2`。这说明当前规则/滤波栈在这些合成扰动包络内没有崩溃；但它仍不是对真实桌面杂物、多人经过、衣料吸收或安装偏移的性能证明。
+当前 3-seed synthetic stress benchmark：
+
+| case | strict presence accuracy mean | decision accuracy mean | coverage mean | false occupied frames |
+|---|---:|---:|---:|---:|
+| nominal / high noise / dropout / noise+dropout | 0.982 | 1.000 | 0.980 | 0 |
+| brief passers-by | 1.000 | 1.000 | ≈0.991 | 0 |
+
+`brief passers-by` 是新增 adversarial case：两次 4–6 秒近距离经过空桌面，系统只允许进入 `uncertain`，不得确认 occupancy，也不得产生 close alert。这说明 duration-aware occupancy 层解决了早期 EMA 会把长一点的路过误判成在座的问题；但它仍不能解决“水杯/书本长期静止反射”与“人长时间静止”之间的根本单点观测 ambiguity。
+
+限制：这些仍是合成扰动包络内的 regression evidence，不是真实桌面性能证明。
 
 ## 7. 验证与实验路线
 

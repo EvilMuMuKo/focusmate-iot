@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import unittest
 
-from focusmate.collection import label_at, parse_label_list, parse_schedule, summarize_rows
+from focusmate.collection import is_momentary_event_label, label_at, parse_label_list, parse_schedule, summarize_rows
 
 
 class CollectionTests(unittest.TestCase):
@@ -22,6 +22,12 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(parse_label_list("away,present"), ["away", "present"])
         with self.assertRaises(ValueError):
             parse_label_list(",".join("l%d" % idx for idx in range(10)))
+
+
+    def test_event_suffix_labels_are_momentary_not_state_intervals(self):
+        self.assertTrue(is_momentary_event_label("enter_event"))
+        self.assertTrue(is_momentary_event_label("out-of-bed event"))
+        self.assertFalse(is_momentary_event_label("occupied"))
 
     def test_summary_counts_valid_distance_ratio_and_labels(self):
         rows = [

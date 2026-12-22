@@ -82,34 +82,39 @@ raw serial samples
 - RoomPulse 默认启用 250 ms 高频超声采样；IMU/环境量以低频完整帧缓存合并，不为方向波形牺牲安装健康信息。
 - dropout valid-ratio、NIS/outlier、mount self-check、方向低置信 abstention、signed-count mismatch/reset 均已实现并有回归测试。
 - deep setback 之前不会输出 `energy_control_recommendation`；grace period 不伪装成控制许可。
+- Desk occupancy 改为 contiguous duration-confirmed 状态层；短暂路人经过只进入 `uncertain`，不再被 EMA 直接提升为在座。
+- NightGuard 改为 confirmed-entry/confirmed-exit 床状态机；床边短干扰不产生 out-of-bed latch，短暂 beam miss 不误报离床。
+- RoomPulse shallow-reversal gate、static-obstruction shape gate、multi-person peak/overlap evidence 与 abstention 已实现；同向尾随双人不再被伪装成可靠单人计数。
+- RoomPulse replay 可从标注 enter/exit 的 signed template margin 推断安装波束方向建议；cost-aware operating-point grid search 已生成 `web/data/policy_calibration.json`。
 - Scenario Intelligence Lab 已由浏览器 CDP 验证：桌面/移动无 console error、无 `undefined/NaN`、keyboard roving tabs 可用、reduced-motion/reduced-transparency/high-contrast media 生效，前景 rAF 约 165 fps（测试机 Chrome/1440×1000）。
 - 合成 fixture 与 stress benchmark 均已生成到 `web/data/`。
 - 真实标注数据采集与 replay 工具已实现；默认 `annotations/` 被 gitignore，避免误提交真人数据。
-- 当前单元测试：42/42 PASS。
+- 当前单元测试：56/56 PASS。
 
 ## 5. 当前 deterministic fixture 指标
 
 运行：
 
 ```bash
-python3 -m focusmate.simulation
+PYTHONPATH=. python3 -m focusmate.simulation
 PYTHONPATH=. ./.venv/bin/python -m unittest discover -s tests -v
 ```
 
+`strict accuracy` 把 abstain/uncertain 帧也算作未正确决策；`decision accuracy` 只在系统给出语义决策时计分，必须和 coverage 一起读。
+
 | 场景 | 指标 | 当前值 | 解释 |
 |---|---|---:|---|
-| Desk | presence accuracy | 1.000 | 合成 fixture 中在座/离开帧分类；真实环境需重新测 |
+| Desk | strict / decision presence accuracy | 0.982 / 1.000 | 合成 fixture 中在座/离开帧分类；coverage 0.980 |
 | Desk | close latency | 2.0 s | 从近距离 episode 开始到确认状态；包含滤波与确认延迟 |
-| Desk | false close frames | 2 frames | 过渡边界帧；不能解读为真实误报率 |
+| Desk | false close / false occupied frames | 2 / 0 | close 边界仍有少量帧；occupancy 不错认 |
 | Desk | sedentary transition events | 1 | 演示压缩时长下检测到一次低活动持续状态 |
-| NightGuard | bed occupancy accuracy | 1.000 | 合成 fixture 的在床/空床粗分类 |
-| NightGuard | exit latency | 0.0 s | 不晚于“床面完全为空”标签；提前/迟滞拆开报告 |
-| NightGuard | exit lead | 1.0 s | 相对空床标签提前 1 秒；signed offset 为 -1.0 s |
+| NightGuard | strict / decision occupancy accuracy | 0.972 / 1.000 | coverage 0.969；abstention 不伪装成决策 |
+| NightGuard | exit latency / false exit frames | 0.5 s / 0 | confirmed-exit dwell 后的合成结果 |
 | NightGuard | sit-up detected | yes | 能在坐起过渡后进入 sit_up 状态 |
 | NightGuard | restlessness peak | 88.2 / 100 | 仍属启发式刻度，需真实夜间数据重新标定 |
 | RoomPulse | crossing count | 4 / 4 | 合成四次穿越全部检出 |
 | RoomPulse | conditional direction accuracy | 1.000 | 只对方向置信度足够的 decision 计分；abstention 单独报告 |
-| RoomPulse | direction abstention rate | 0.000 | 当前 fixture 未弃权；快速穿越压力用例会暴露弃权 |
+| RoomPulse | direction abstention rate | 0.000 | 当前 nominal fixture 未弃权；overlap/fast stress 会暴露弃权 |
 | RoomPulse | final occupancy error | 0 | 合成序列最终计数正确 |
 | RoomPulse | mean/max occupancy error | 0.056 / 1.0 人 | 误差主要来自穿越完成确认延迟期间的瞬时计数，不代表长期稳态偏差 |
 
@@ -127,11 +132,18 @@ PYTHONPATH=. python3 -m focusmate.benchmark --output web/data/stress_benchmark.j
 
 | 场景 / case | 结果 | 解释 |
 |---|---|---|
-| Desk nominal / high noise / dropout bursts / noise+dropout | presence accuracy mean 均为 1.000 | 在当前合成噪声包络内状态层稳定；不是真实环境证明 |
-| NightGuard high noise / noise+dropout | bed occupancy accuracy mean 0.996，min 0.994 | 高噪声下有少量边界帧退化，符合预期且可监控 |
+| Desk nominal / high noise / dropout / noise+dropout | strict accuracy 0.982；decision accuracy 1.000；coverage 0.980 | 在当前合成噪声包络内决策层稳定；coverage 与 abstention 同时报告 |
+| Desk brief passers-by | strict/decision accuracy 1.000；false occupied 0；coverage ≈0.991 | 4–6 秒路人经过不再被确认为在座 |
+| NightGuard nominal/high-noise | strict 0.972；decision 1.000；false exit 0 | 高噪声下仍有边界 abstention，但不误报离床 |
+| NightGuard dropout/noise+dropout | strict 0.966；decision 1.000；false exit 0 | dropout 影响 coverage，不制造 catastrophic exit false alarm |
+| NightGuard bedside walk-bys | strict/decision 1.000；false exit 0 | 床边短干扰不会形成 out-of-bed latch |
+| NightGuard brief beam miss | strict 0.925；decision 1.000；coverage 0.925；false exit 0 | 短暂滚出波束会诚实 abstain，但不误报离床 |
 | RoomPulse fast crossing @ 0.5 s | conditional direction accuracy 1.000；abstention mean 0.083；mean occupancy error 0.180 | 系统宁愿弃权也不强判，但计数误差暴露采样率限制 |
 | RoomPulse fast crossing @ 0.25 s | abstention 0；mean occupancy error 0.037；completion latency 4.31 s vs 5.00 s | 证明 250 ms 高频超声通道对方向波形有实际算法价值 |
-| RoomPulse slow/baseline drift/dropout | conditional direction accuracy 1.000 | 仍属模板自洽合成结果，需要真人穿越数据证伪 |
+| RoomPulse opposite overlap @ 0.5 s | direction accuracy 0.500；final occupancy error 1 | 低频下反方向重叠仍是硬边界 |
+| RoomPulse opposite overlap @ 0.25 s | direction accuracy 1.000；final occupancy error 0；abstention mean ≈0.333 | 高采样显著提高可分性，但仍保留诚实弃权 |
+| RoomPulse tailgating pair | 1 个 merged overlap event；count update blocked；final occupancy error 2 | 保守弃权造成可审计 undercount，优于把双人伪装成可靠单人计数 |
+| RoomPulse shallow reversal | final occupancy error 0 | 浅折返不再被误计为完整穿越 |
 
 关键工程结论：RoomPulse 的 250 ms fast-distance mode 不是性能噱头，而是方向模板可辨识性的采样率前提；如果只能 1 Hz 全量轮询，方向分类应更保守甚至禁用 signed count。
 
@@ -166,9 +178,9 @@ PYTHONPATH=. ./.venv/bin/python -m focusmate.replay annotations/desk_trial01.jso
 ## 9. 下一步 P0/P1
 
 1. 用真实采集数据重新标定 presence/close/doorway template/bed state 参数。
-2. RoomPulse 安装方向标定向导：让用户走 enter/exit 各 5 次，自动学习模板符号。
-3. 多人重叠、门半开、宠物/推车和床边坐卧边界 fixture。
-4. conformal/cost-aware alert calibration 第一版。
+2. 把 replay 的 beam-orientation suggestion 包装成安装方向标定向导：让用户走 enter/exit 各 5 次，operator 确认后写入本地配置。
+3. 门半开、宠物/推车和床边坐卧边界 fixture；多人 overlap 需要真实 waveform 检验当前 peak–valley 证据。
+4. 用 labeled replay 替换 synthetic validation，重新跑 cost-aware operating-point calibration；逐步引入 conformal/online calibration。
 5. 多节点 `node_id` 抽象，避免后续多传感器时重构协议。
 6. 真实 MQTT/ThingsPanel 云端字段和 command schema 验证。
 

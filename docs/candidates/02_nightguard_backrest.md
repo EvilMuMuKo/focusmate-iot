@@ -149,6 +149,13 @@ oscillatory_activity = clamp(100 × residual_rms / 2.2, 0, 100)
 
 关键工程语义：`out_of_bed` 是一个 **latched care state**，不是“此刻床为空”的瞬时观测。只要床仍为空且此前有人在床，它就应保持，直到重新检测到占用。否则照护者会看到状态从“离床”退化成“空床”，误以为风险解除。
 
+当前实现进一步把“瞬时 echo”与“照护语义上的在床”分开：
+
+- 非空 echo 必须持续积累到 `bed_entry_confirm_seconds`（默认 10 s）才成为 confirmed bed occupancy；短暂护理/路过/弯腰整理床面只进入 `uncertain` 候选，不会制造后续的 false out-of-bed。
+- 空床 echo 必须持续 `exit_confirm_seconds`（默认 2 s）才触发 latched `out_of_bed`；翻身短暂滚出波束或几秒 specular miss 不应拉警报。
+- candidate timer 同样在确认阈值附近截顶；它是 contiguous-evidence timer，不是从系统启动开始积分的永久记忆。
+- 根本边界仍然存在：如果有人在空床波束内停留超过确认时长，单点超声无法区分“护理人员/物体”与“真实上床者”。该设计只能降低短时干扰误报，不能消灭长时遮挡 ambiguity。
+
 ### 4.4 坐起/离床风险分数
 
 当前原型 risk score 是可解释启发组合：
@@ -287,15 +294,29 @@ PYTHONPATH=. ./.venv/bin/python -m focusmate.replay annotations/night_trial01.js
 
 当前确定性 fixture：
 
-- bed occupancy accuracy：`1.000`；
-- exit latency：`0.0 s`；
-- exit lead：`1.0 s`，signed offset `-1.0 s`（相对于床面完全为空标签提前 1 秒）；
+- strict bed occupancy accuracy：`0.972`；
+- decision-only bed occupancy accuracy：`1.000`，coverage：`0.969`；
+- exit latency：`0.5 s`（相对于床面完全为空标签）；
+- false exit frames：`0`；
 - sit-up detected：`true`；
 - sit-up first timestamp：约 `101 s`；
-- restlessness peak：`88.2 / 100`，发生在 `occupied_moving`；`sit_up` 帧的 restlessness 为 0，残余振荡单独作为 postural activity 解释；
-- 3-seed stress benchmark：nominal/dropout 为 `1.000`，high-noise 与 noise+dropout mean `0.996`、min `0.994`。
+- restlessness peak：`88.2 / 100`，发生在 `occupied_moving`；`sit_up` 帧的 restlessness 为 0，残余振荡单独作为 postural activity 解释。
 
-限制：合成数据没有真实被褥吸收、多人体反射、宠物、护理人员介入、床外跌倒等复杂情况。`0.996–1.000` 只是合成扰动包络内的 regression evidence，不是照护场景性能证明。
+当前 3-seed synthetic stress benchmark：
+
+| case | strict occupancy accuracy mean | decision accuracy mean | coverage mean | false exit frames |
+|---|---:|---:|---:|---:|
+| nominal / high noise | 0.972 | 1.000 | ≈0.965–0.969 | 0 |
+| dropout / noise+dropout | 0.966 | 1.000 | ≈0.959–0.963 | 0 |
+| bedside walk-bys | 1.000 | 1.000 | ≈1.000 | 0 |
+| brief beam miss | 0.925 strict / 1.000 decision | 1.000 | ≈0.925 | 0 |
+
+两个 adversarial case 的含义：
+
+1. `bedside walk-bys`：床 initially empty，两次 6–8 秒床边干扰不得确认 occupancy，也不得产生 out-of-bed latch。
+2. `brief beam miss`：confirmed occupant 短暂滚出波束 1.5 s，系统允许 abstain/uncertain，但不得误报离床。strict accuracy 较低主要来自这些诚实 abstention 帧；decision accuracy 与 coverage 必须一起读。
+
+限制：合成数据没有真实被褥吸收、多人体反射、宠物、护理人员长时间介入、床外跌倒等复杂情况。以上只是 regression evidence，不是照护场景性能证明。
 
 ## 7. 验证路线
 

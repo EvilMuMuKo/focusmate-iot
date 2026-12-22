@@ -3,7 +3,19 @@ import unittest
 
 from focusmate.dsp import BayesianRunLengthDetector, RobustDistanceTracker, window_metrics
 from focusmate.scenario_engine import ScenarioEngine
-from focusmate.simulation import build_catalog, run_engine, simulate_desk, simulate_nightguard, simulate_roompulse
+from focusmate.simulation import (
+    build_catalog,
+    run_engine,
+    simulate_desk,
+    simulate_desk_walkby,
+    simulate_nightguard,
+    simulate_nightguard_beam_miss,
+    simulate_nightguard_walkby,
+    simulate_roompulse,
+    simulate_roompulse_opposite_overlap,
+    simulate_roompulse_shallow_reversal,
+    simulate_roompulse_tailgating,
+)
 
 
 class RobustTrackerTests(unittest.TestCase):
@@ -91,6 +103,29 @@ class ScenarioEngineTests(unittest.TestCase):
         self.assertTrue(situp_rows)
         self.assertTrue(all(out.get("restlessness_index") == 0.0 for out in situp_rows))
         self.assertTrue(any((out.get("postural_activity_index") or 0.0) > 0.0 for out in situp_rows))
+
+
+
+    def test_nightguard_bedside_walkbys_do_not_create_exit_alert(self):
+        spec = simulate_nightguard_walkby(seed=9407)
+        outputs, events = run_engine(spec)
+        self.assertNotIn("out_of_bed", [out["state"] for out in outputs])
+        self.assertFalse(any(event.get("state") == "out_of_bed" for event in events))
+        self.assertTrue(any(out["state"] == "uncertain" for out in outputs))
+
+    def test_nightguard_brief_beam_miss_does_not_create_exit_alert(self):
+        spec = simulate_nightguard_beam_miss(seed=9507)
+        outputs, events = run_engine(spec)
+        self.assertNotIn("out_of_bed", [out["state"] for out in outputs])
+        self.assertFalse(any(event.get("state") == "out_of_bed" for event in events))
+        self.assertTrue(any(out["state"] == "uncertain" for out in outputs))
+
+    def test_desk_brief_passerbys_do_not_confirm_occupancy(self):
+        spec = simulate_desk_walkby(seed=7501)
+        outputs, _events = run_engine(spec)
+        occupied_states = {"present", "active_focus", "too_close", "sedentary"}
+        self.assertFalse(any(out["state"] in occupied_states for out in outputs))
+        self.assertTrue(any(out["state"] == "uncertain" for out in outputs))
 
     def test_roompulse_waits_for_deep_setback_before_energy_control_recommendation(self):
         engine = ScenarioEngine("roompulse_doorway", overrides={"vacancy_setback_seconds": 2.0})
@@ -189,6 +224,67 @@ class ScenarioEngineTests(unittest.TestCase):
         self.assertEqual(out["state"], "doorway_blocked")
         self.assertTrue(out["doorway_blocked"])
         self.assertEqual(out["intervention"], "none")
+
+
+    def test_roompulse_shallow_reversal_abstains_from_count_update(self):
+        spec = simulate_roompulse_shallow_reversal(seed=8304)
+        outputs, events = run_engine(spec)
+        crossings = [e for e in events if e.get("type") == "doorway_crossing"]
+        self.assertTrue(crossings)
+        self.assertTrue(all(not e.get("count_updated") for e in crossings))
+        self.assertTrue(all(e.get("direction") == "ambiguous" for e in crossings))
+        self.assertTrue(any(e.get("traversal_evidence_ok") is False for e in crossings))
+        self.assertEqual(outputs[-1]["occupancy_count"], 0)
+
+
+
+    def test_roompulse_obstruction_onset_and_release_do_not_manufacture_crossing_counts(self):
+        engine = ScenarioEngine("roompulse_doorway", expected_dt=0.25)
+        events = []
+        ts = 0.0
+        while ts < 2.0:
+            engine.update({"ts": ts, "sample_ts": ts, "distance": 210.0, "roll": 0.0, "pitch": 0.0})
+            ts += 0.25
+        while ts < 11.0:
+            result = engine.update({"ts": ts, "sample_ts": ts, "distance": 125.0, "roll": 0.0, "pitch": 0.0})
+            events.extend(result["events"])
+            ts += 0.25
+        release_start = ts
+        while ts < release_start + 2.0:
+            u = (ts - release_start) / 2.0
+            result = engine.update({"ts": ts, "sample_ts": ts, "distance": 125.0 + 85.0 * u, "roll": 0.0, "pitch": 0.0})
+            events.extend(result["events"])
+            ts += 0.25
+        while ts < release_start + 5.0:
+            result = engine.update({"ts": ts, "sample_ts": ts, "distance": 210.0, "roll": 0.0, "pitch": 0.0})
+            events.extend(result["events"])
+            ts += 0.25
+        crossings = [event for event in events if event.get("type") == "doorway_crossing"]
+        self.assertTrue(crossings)
+        self.assertTrue(all(event.get("static_obstruction_suspected") for event in crossings))
+        self.assertTrue(all(not event.get("count_updated") for event in crossings))
+        self.assertEqual(engine.occupancy_count, 0)
+        self.assertFalse(engine.doorway_blocked)
+
+    def test_roompulse_tailgating_multi_peak_blocks_count_update_as_overlap_uncertainty(self):
+        spec = simulate_roompulse_tailgating(seed=8304)
+        outputs, events = run_engine(spec)
+        crossings = [e for e in events if e.get("type") == "doorway_crossing"]
+        self.assertTrue(crossings)
+        self.assertTrue(any(e.get("multi_person_overlap_suspected") for e in crossings))
+        self.assertTrue(any(e.get("overlap_blocked_count_update") for e in crossings))
+        self.assertTrue(all(not e.get("count_updated") for e in crossings))
+        self.assertEqual(outputs[-1]["occupancy_count"], 0)
+
+    def test_roompulse_high_rate_opposite_overlap_abstains_and_preserves_signed_count(self):
+        spec = simulate_roompulse_opposite_overlap(seed=8304, dt=0.25)
+        outputs, events = run_engine(spec)
+        crossings = [e for e in events if e.get("type") == "doorway_crossing"]
+        self.assertGreaterEqual(len(crossings), 2)
+        self.assertEqual(crossings[0]["direction"], "enter")
+        self.assertEqual(crossings[-1]["direction"], "ambiguous")
+        self.assertFalse(crossings[-1]["count_updated"])
+        self.assertEqual(outputs[-1]["occupancy_count"], 1)
 
     def test_roompulse_reports_mount_check_after_attachment_attitude_shift(self):
         engine = ScenarioEngine("roompulse_doorway")

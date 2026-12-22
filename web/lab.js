@@ -48,6 +48,16 @@ const REASON_LABELS_ZH = {
   "vacancy duration exceeds energy setback delay": "空置时长超过节能 setback 延迟",
 };
 
+const COST_LABELS_ZH = {
+  final_occupancy_error_per_person: "最终人数误差",
+  mean_occupancy_error: "平均人数误差",
+  wrong_direction_decision: "错误方向计数",
+  truth_miss: "漏检穿越",
+  matched_abstention: "弃权成本",
+  false_count_update: "虚假计数更新",
+  count_mismatch: "计数矛盾",
+};
+
 const METRIC_LABELS_ZH = {
   presence_accuracy: "在座准确率", close_latency_seconds: "过近检测延迟", false_close_frames: "误报过近帧", sedentary_transition_events: "久坐转移事件", frames: "回归帧数",
   bed_occupancy_accuracy: "在床准确率", exit_latency_seconds: "离床延迟", exit_lead_seconds: "离床提前量", exit_signed_offset_seconds: "离床 signed offset",
@@ -70,6 +80,7 @@ const app = {
   catalog: null,
   scenarios: [],
   stress: null,
+  policy: null,
   activeIndex: 0,
   chainKey: "demand",
   time: 0,
@@ -230,6 +241,7 @@ async function boot() {
     renderScenarioNavigation();
     selectScenario(0, { immediate: true });
     loadStressBenchmark();
+    loadPolicyCalibration();
     requestAnimationFrame(tick);
   } catch (error) {
     showLoadError(error);
@@ -246,6 +258,17 @@ async function loadStressBenchmark() {
     app.stress = { error: error.message };
   }
   renderStressBenchmark();
+}
+
+async function loadPolicyCalibration() {
+  try {
+    const response = await fetch("data/policy_calibration.json", { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    app.policy = await response.json();
+  } catch (error) {
+    app.policy = { error: error.message };
+  }
+  renderPolicyCalibration();
 }
 
 function showLoadError(error) {
@@ -439,6 +462,7 @@ function renderActiveScenario() {
   $("#active-title").textContent = scenario.title;
   $("#scene-caption").textContent = scenario.subtitle;
   $("#scene-badge").textContent = "SYNTHETIC FIXTURE";
+  $("#timeline-legend").textContent = scenario.id === "roompulse_doorway" ? "色块为检测穿越事件；虚线表示未更新计数" : "拖动画面或按 ← → 精确移动";
   renderChainTabs();
   renderMetrics();
   renderEvents();
@@ -499,9 +523,14 @@ function describeEvent(event) {
   if (event.type === "doorway_crossing") {
     const directionCopy = event.direction === "enter" ? "进入" : event.direction === "exit" ? "离开" : "方向存疑";
     const confidence = Number.isFinite(Number(event.direction_confidence)) ? `${Math.round(event.direction_confidence * 100)}%` : "—";
+    const caveats = [];
+    if (event.count_updated === false) caveats.push("未更新计数");
+    if (event.multi_person_overlap_suspected) caveats.push(`重叠峰 ×${event.estimated_peak_count || 2}`);
+    if (event.traversal_evidence_ok === false) caveats.push("穿越深度不足");
+    if (event.static_obstruction_suspected) caveats.push("静态遮挡");
     return {
       title: `${directionCopy}穿越 · confidence ${confidence}`,
-      detail: `${formatSeconds(event.ts)} · duration ${event.duration_seconds}s · occupancy ${event.occupancy_count}`,
+      detail: `${formatSeconds(event.ts)} · duration ${event.duration_seconds}s · occupancy ${event.occupancy_count}${caveats.length ? " · " + caveats.join(" · ") : ""}`,
     };
   }
   if (event.type === "scenario_state_change") {
@@ -555,6 +584,12 @@ function renderStressBenchmark() {
     fast_crossing_high_rate: "快速穿越 · 0.25s",
     slow_crossing: "慢速穿越",
     baseline_drift: "baseline 漂移",
+    shallow_reversal: "浅层折返 · 0.5s",
+    shallow_reversal_high_rate: "浅层折返 · 0.25s",
+    tailgating_enter_pair: "尾随双人 · 0.5s",
+    tailgating_enter_pair_high_rate: "尾随双人 · 0.25s",
+    opposite_direction_overlap: "对向重叠 · 0.5s",
+    opposite_direction_overlap_high_rate: "对向重叠 · 0.25s",
   };
   const rows = Object.entries(cases).map(([key, value]) => {
     const aggregate = value.aggregate || {};
@@ -571,6 +606,12 @@ function renderStressBenchmark() {
       const abstain = aggregate.direction_abstention_rate?.mean;
       const occ = aggregate.mean_abs_occupancy_error?.mean;
       detail = `abstain ${Math.round((abstain || 0) * 100)}% · occ err ${formatMetricValue(occ)}`;
+      if ((primary === null || primary === undefined) && aggregate.count_update_error) {
+        const expected = Math.max(1, aggregate.expected_count_updates?.mean || 0);
+        const error = aggregate.count_update_error.mean || 0;
+        primary = clamp(1 - error / expected, 0, 1);
+        detail = `count integrity · err ${formatMetricValue(error)} · occ err ${formatMetricValue(occ)}`;
+      }
     }
     return {
       key,
@@ -584,7 +625,7 @@ function renderStressBenchmark() {
     return;
   }
   const stressNote = scenario.id === "roompulse_doorway"
-    ? "conditional accuracy 只在方向置信度足够时计入；ambiguous/abstention 单独报告。计数矛盾会把 occupancy trust 降到需要人工 reset。"
+    ? "conditional accuracy 只在方向置信度足够时计入；ambiguous/abstention 单独报告。多人重叠单点超声不可完备分辨：系统优先标记重叠/弃权，而不是伪造计数；阵列或毫米波是硬件升级路径。"
     : "压力屏显示固定 seed 下的均值/最差值，用于暴露阈值脆弱性和传感器健康退化；不能替代真实人体/真实安装数据。";
   target.innerHTML = rows.map((row) => `
     <div class="stress-row">
@@ -593,6 +634,68 @@ function renderStressBenchmark() {
       <span class="stress-value">${Math.round(row.primary * 100)}% <small>${escapeHtml(row.detail)}</small></span>
     </div>`).join("") + `
     <div class="stress-note">${escapeHtml(stressNote)}</div>`;
+}
+
+
+function renderPolicyCalibration() {
+  const target = $("#policy-summary");
+  if (!target) return;
+  if (!app.policy) {
+    target.textContent = "正在加载 policy calibration…";
+    return;
+  }
+  if (app.policy.error) {
+    target.innerHTML = `<div class="stress-note">policy_calibration.json 尚未生成或加载失败：${escapeHtml(app.policy.error)}。运行 <code>python3 -m focusmate.policy_calibration</code> 可重新生成。</div>`;
+    return;
+  }
+  const rows = app.policy.pareto_rows || [];
+  if (!rows.length) {
+    target.innerHTML = `<div class="stress-note">policy calibration 没有可渲染数据。</div>`;
+    return;
+  }
+  const confidences = [...new Set(rows.map((row) => row.min_direction_confidence))].sort((a, b) => a - b);
+  const peaks = [...new Set(rows.map((row) => row.min_peak_depletion_cm))].sort((a, b) => a - b);
+  const costs = rows.map((row) => row.weighted_cost);
+  const minCost = Math.min(...costs);
+  const maxCost = Math.max(...costs);
+  const lookup = new Map(rows.map((row) => [`${row.min_direction_confidence}|${row.min_peak_depletion_cm}`, row]));
+  const best = app.policy.best || rows[0];
+  const defaults = app.policy.default_coordinate || {};
+  const head = `<tr><th>min peak ↓ / confidence →</th>${confidences.map((value) => `<th>${value.toFixed(2)}</th>`).join("")}</tr>`;
+  const body = peaks.map((peak) => {
+    const cells = confidences.map((confidence) => {
+      const row = lookup.get(`${confidence}|${peak}`);
+      if (!row) return `<td>—</td>`;
+      const normalized = maxCost === minCost ? 0 : (row.weighted_cost - minCost) / (maxCost - minCost);
+      const hue = Math.round(158 - 142 * normalized);
+      const classes = [
+        row.weighted_cost === best.weighted_cost ? "best-cell" : "",
+        confidence === defaults.min_direction_confidence && peak === defaults.min_peak_depletion_cm ? "default-cell" : "",
+      ].filter(Boolean).join(" ");
+      const tags = [row.weighted_cost === best.weighted_cost ? "best" : "cost"].join(" ");
+      return `<td class="${classes}" style="--cell-hue:${hue}"><strong>${formatMetricValue(row.weighted_cost)}</strong><small>${tags}</small></td>`;
+    }).join("");
+    return `<tr><th class="row-head">${formatMetricValue(peak)} cm</th>${cells}</tr>`;
+  }).join("");
+  const costChips = Object.entries(app.policy.cost_matrix || {}).map(([key, value]) => `<span class="cost-chip">${escapeHtml(COST_LABELS_ZH[key] || key)} ×${formatMetricValue(value)}</span>`).join("");
+  const delta = Number.isFinite(Number(app.policy.default_weighted_cost)) ? app.policy.default_weighted_cost - best.weighted_cost : null;
+  target.innerHTML = `
+    <div class="policy-layout">
+      <div class="policy-heatmap-wrap">
+        <table class="policy-heatmap" aria-label="RoomPulse 计数决策阈值成本热力图">
+          <thead>${head}</thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>
+      <div class="policy-side">
+        <div class="policy-best">
+          <strong>${best.min_direction_confidence?.toFixed(2)} / ${formatMetricValue(best.min_peak_depletion_cm)}cm</strong>
+          <small>confidence / peak depletion · weighted cost ${formatMetricValue(best.weighted_cost)}${delta !== null ? ` · default Δ ${formatMetricValue(delta)}` : ""}</small>
+        </div>
+        <div class="cost-chip-grid">${costChips}</div>
+        <div class="policy-note">热力图是显式成本矩阵下的合成验证先验：错误方向计数和虚假计数更新的代价高于弃权，但弃权不是免费。它用于暴露阈值敏感性，不在没有真实标注 replay 前宣称现场最优。</div>
+      </div>
+    </div>`;
 }
 
 function renderEvidence() {
@@ -1312,6 +1415,39 @@ function drawTimeline() {
     ctx.stroke();
   });
   ctx.restore();
+
+  // Detected doorway crossings are shown as evidence spans, not just text events:
+  // enter/exit/ambiguous must remain visually distinguishable at a glance.
+  if (scenario.id === "roompulse_doorway") {
+    ctx.save();
+    (scenario.events || []).filter((event) => event.type === "doorway_crossing").forEach((event) => {
+      const x0 = xFor(event.start_ts || event.ts || 0);
+      const x1 = xFor(event.ts || 0);
+      const width = Math.max(2, x1 - x0);
+      const isEnter = event.direction === "enter";
+      const isExit = event.direction === "exit";
+      const color = isEnter ? "#7ef0c1" : isExit ? "#ff9f43" : "#b69cff";
+      ctx.fillStyle = alpha(color, event.count_updated === false ? 0.075 : 0.13);
+      ctx.fillRect(x0, plot.y, width, plot.h * 0.72);
+      ctx.strokeStyle = alpha(color, event.count_updated === false ? 0.45 : 0.78);
+      ctx.lineWidth = event.count_updated === false ? 1 : 1.6;
+      ctx.setLineDash(event.count_updated === false ? [3, 4] : []);
+      ctx.strokeRect(x0, plot.y, width, plot.h * 0.72);
+      ctx.setLineDash([]);
+      ctx.fillStyle = alpha(color, 0.95);
+      ctx.font = "700 9px ui-sans-serif, system-ui";
+      ctx.textAlign = "center";
+      const glyph = isEnter ? "IN" : isExit ? "OUT" : "ABS";
+      ctx.fillText(glyph, x0 + width / 2, plot.y + 10);
+      if (event.multi_person_overlap_suspected || event.static_obstruction_suspected) {
+        ctx.fillStyle = "rgba(255,100,116,0.92)";
+        ctx.beginPath();
+        ctx.arc(x1 - 4, plot.y + 5, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
+    ctx.restore();
+  }
 
   // Raw measurements.
   ctx.save();

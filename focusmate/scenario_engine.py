@@ -24,6 +24,8 @@ SCENARIO_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "close_hysteresis_cm": 4.0,
         "close_confirm_seconds": 1.5,
         "presence_response_seconds": 2.0,
+        "presence_confirm_seconds": 4.0,
+        "away_confirm_seconds": 3.0,
         "sedentary_seconds": 45.0,  # short demo default; production default is 45 minutes
         "sedentary_range_cm": 2.0,
         "active_rms_cm": 0.65,
@@ -38,6 +40,8 @@ SCENARIO_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "moving_rms_cm": 0.9,
         "moving_range_cm": 5.0,
         "exit_window_seconds": 10.0,
+        "bed_entry_confirm_seconds": 10.0,
+        "exit_confirm_seconds": 2.0,
         "uncertain_valid_ratio": 0.35,
         "mount_warn_deg": 10.0,
     },
@@ -52,6 +56,9 @@ SCENARIO_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "vacancy_setback_seconds": 180.0,
         "beam_tilted_inside": True,
         "min_direction_confidence": 0.55,
+        "min_peak_depletion_cm": 45.0,
+        "overlap_policy": "abstain",
+        "overlap_peak_prominence_cm": 8.0,
     },
 }
 
@@ -103,6 +110,56 @@ def _triangle_template(u: float, attack: float) -> float:
     return max(0.0, 1.0 - (u - attack) / max(1e-6, 1.0 - attack))
 
 
+def estimate_depletion_peak_count(rows: List[Tuple[float, float]], baseline_distance: float, min_prominence_cm: float = 8.0, separation_seconds: float = 0.7) -> Dict[str, Any]:
+    """Estimate significant depletion-peak multiplicity from raw microshape rows.
+
+    This is not a people-counting oracle. It only detects peak–valley–peak evidence
+    that a single nearest-reflector waveform is unlikely to represent one isolated
+    crossing. The caller should treat multiplicity as an overlap/uncertainty flag,
+    not as proof that all peaks moved in the same direction.
+    """
+    clean: List[Tuple[float, float]] = []
+    for ts, distance in rows:
+        value = finite_float(distance)
+        if value is not None:
+            clean.append((float(ts), float(baseline_distance) - value))
+    if len(clean) < 5:
+        return {"peak_count": 1, "peak_valley_dip_cm": 0.0, "secondary_peak_ratio": 0.0, "peaks": []}
+    values = [value for _ts, value in clean]
+    peak_value = max(values)
+    if peak_value < 20.0:
+        return {"peak_count": 1, "peak_valley_dip_cm": 0.0, "secondary_peak_ratio": 0.0, "peaks": []}
+    candidates: List[Tuple[float, float, int]] = []
+    for idx in range(1, len(values) - 1):
+        if values[idx] >= values[idx - 1] and values[idx] >= values[idx + 1] and values[idx] >= 0.55 * peak_value:
+            candidates.append((clean[idx][0], values[idx], idx))
+    merged: List[Tuple[float, float, int]] = []
+    for candidate in candidates:
+        if merged and candidate[0] - merged[-1][0] < separation_seconds:
+            if candidate[1] > merged[-1][1]:
+                merged[-1] = candidate
+        else:
+            merged.append(candidate)
+    extra_peaks = 0
+    max_dip = 0.0
+    secondary_ratio = 0.0
+    for first, second in zip(merged, merged[1:]):
+        left_idx = first[2]
+        right_idx = second[2]
+        valley = min(values[left_idx:right_idx + 1])
+        dip = min(first[1], second[1]) - valley
+        max_dip = max(max_dip, dip)
+        secondary_ratio = max(secondary_ratio, min(first[1], second[1]) / max(1e-6, max(first[1], second[1])))
+        if dip >= min_prominence_cm:
+            extra_peaks += 1
+    return {
+        "peak_count": max(1, min(3, 1 + extra_peaks)),
+        "peak_valley_dip_cm": round(max_dip, 3),
+        "secondary_peak_ratio": round(secondary_ratio, 3),
+        "peaks": [{"ts": round(ts, 3), "depletion_cm": round(value, 3)} for ts, value, _idx in merged],
+    }
+
+
 class ScenarioEngine:
     """Stateful edge inference for one ultrasonic+IMU node."""
 
@@ -126,12 +183,18 @@ class ScenarioEngine:
 
         # Desk state
         self.presence_belief = 0.5
+        self.presence_confirmed = False
+        self.presence_candidate_seconds = 0.0
+        self.away_candidate_seconds = 0.0
         self.close_seconds = 0.0
         self.close_active = False
         self.sedentary_seconds = 0.0
 
         # NightGuard state
         self.last_occupied_ts: Optional[float] = None
+        self.bed_occupancy_confirmed = False
+        self.occupied_candidate_seconds = 0.0
+        self.empty_candidate_seconds = 0.0
         self.backrest_baseline_pitch: Optional[float] = None
         self.out_of_bed_latch = False
 
@@ -140,6 +203,7 @@ class ScenarioEngine:
         self.crossing_active = False
         self.crossing_start = 0.0
         self.crossing_rows: List[Tuple[float, float]] = []
+        self.crossing_raw_rows: List[Tuple[float, float]] = []
         self.crossing_below_since: Optional[float] = None
         self.enter_count = 0
         self.exit_count = 0
@@ -151,6 +215,7 @@ class ScenarioEngine:
         self.vacancy_since: Optional[float] = None
         self.completed_crossings: List[Dict[str, Any]] = []
         self.shape_rows: Deque[Tuple[float, float]] = deque(maxlen=120)
+        self.raw_shape_rows: Deque[Tuple[float, float]] = deque(maxlen=120)
 
         self.state = "initializing"
         self.state_since: Optional[float] = None
@@ -290,6 +355,28 @@ class ScenarioEngine:
         else:
             self.presence_belief += 0.03 * (0.5 - self.presence_belief)
 
+        # Presence itself is duration-aware, not just an exponentially smoothed
+        # range value. A passer-by can create a strong but brief depletion; only a
+        # sustained candidate may enter the occupied state machine. Leaving also
+        # requires dwell evidence so one specular dropout does not erase presence.
+        presence_confirm = float(cfg["presence_confirm_seconds"])
+        if self.presence_belief >= 0.52:
+            # This is a contiguous-evidence timer, not a lifetime integral. Cap it
+            # just above the confirmation threshold so a long occupied episode does
+            # not take minutes to decay after the person leaves.
+            self.presence_candidate_seconds = min(presence_confirm + 1.0, self.presence_candidate_seconds + dt)
+            self.away_candidate_seconds = 0.0
+        elif self.presence_belief <= 0.28:
+            self.away_candidate_seconds += dt
+            self.presence_candidate_seconds = max(0.0, self.presence_candidate_seconds - dt * 2.5)
+        else:
+            self.presence_candidate_seconds = max(0.0, self.presence_candidate_seconds - dt * 0.8)
+            self.away_candidate_seconds = max(0.0, self.away_candidate_seconds - dt * 0.5)
+        if self.presence_candidate_seconds >= presence_confirm:
+            self.presence_confirmed = True
+        if self.away_candidate_seconds >= float(cfg["away_confirm_seconds"]):
+            self.presence_confirmed = False
+
         close_candidate = False
         if distance is not None:
             threshold = float(cfg["too_close_cm"]) + (float(cfg["close_hysteresis_cm"]) if self.close_active else 0.0)
@@ -303,7 +390,7 @@ class ScenarioEngine:
 
         f15 = base["features_15s"]
         f10 = base["features_10s"]
-        occupied = self.presence_belief >= 0.45
+        occupied = self.presence_confirmed
         low_motion = f15["valid_ratio"] > 0.45 and f15["range"] <= float(cfg["sedentary_range_cm"])
         if occupied and not close_confirmed and low_motion:
             self.sedentary_seconds += dt
@@ -319,9 +406,15 @@ class ScenarioEngine:
         elif float(base["valid_ratio_10s"]) < 0.35:
             next_state = "uncertain"
             reason = "valid echo ratio too low for trustworthy desk-state inference"
-        elif self.presence_belief < 0.30:
+        elif not self.presence_confirmed and self.presence_candidate_seconds > 0.35:
+            next_state = "uncertain"
+            reason = "presence candidate has not sustained long enough to confirm occupancy"
+        elif self.presence_belief < 0.30 and not self.presence_confirmed:
             next_state = "away"
             reason = "range evidence inconsistent with a seated occupant"
+        elif self.presence_confirmed and self.presence_belief < 0.30:
+            next_state = "uncertain"
+            reason = "presence is fading but away dwell has not confirmed departure"
         elif close_confirmed:
             next_state = "too_close"
             reason = "confirmed close-range episode with hysteresis"
@@ -380,6 +473,9 @@ class ScenarioEngine:
             "score": round(focus_score, 1),
             "focus_score": round(focus_score, 1),
             "presence_belief": round(self.presence_belief, 3),
+            "presence_confirmed": bool(self.presence_confirmed),
+            "presence_candidate_seconds": round(self.presence_candidate_seconds, 2),
+            "away_candidate_seconds": round(self.away_candidate_seconds, 2),
             "close_seconds": round(self.close_seconds, 2),
             "sedentary_seconds": round(self.sedentary_seconds, 1),
             "risk_score": round(100.0 - focus_score, 1),
@@ -409,22 +505,47 @@ class ScenarioEngine:
             near_situp = False
 
         currently_occupied = distance is not None and not near_empty
+        bed_entry_confirm = float(cfg["bed_entry_confirm_seconds"])
         if currently_occupied:
             self.last_occupied_ts = ts
-            self.out_of_bed_latch = False
+            self.occupied_candidate_seconds = min(bed_entry_confirm + 1.0, self.occupied_candidate_seconds + dt)
+            self.empty_candidate_seconds = 0.0
+            if self.occupied_candidate_seconds >= bed_entry_confirm:
+                if not self.bed_occupancy_confirmed:
+                    self.bed_occupancy_confirmed = True
+                self.out_of_bed_latch = False
+        elif near_empty:
+            self.empty_candidate_seconds += dt
+            # Dropouts/specular misses should erode, not instantly erase, occupancy evidence.
+            self.occupied_candidate_seconds = max(0.0, self.occupied_candidate_seconds - dt * 0.5)
+            if self.empty_candidate_seconds >= float(cfg["exit_window_seconds"]):
+                self.bed_occupancy_confirmed = False
+        else:
+            self.occupied_candidate_seconds = max(0.0, self.occupied_candidate_seconds - dt * 0.25)
+            self.empty_candidate_seconds = max(0.0, self.empty_candidate_seconds - dt)
 
         if valid_ratio < float(cfg["uncertain_valid_ratio"]):
             next_state = "uncertain"
             reason = "valid echo ratio too low for bed-state inference"
         elif near_empty:
-            recently_occupied = self.last_occupied_ts is not None and (ts - self.last_occupied_ts) <= float(cfg["exit_window_seconds"])
-            if recently_occupied or self.out_of_bed_latch:
+            recently_occupied = (
+                self.bed_occupancy_confirmed
+                and self.last_occupied_ts is not None
+                and (ts - self.last_occupied_ts) <= float(cfg["exit_window_seconds"])
+            )
+            if (recently_occupied or self.out_of_bed_latch) and self.empty_candidate_seconds >= float(cfg["exit_confirm_seconds"]):
                 next_state = "out_of_bed"
                 self.out_of_bed_latch = True
-                reason = "bed remains empty after an occupied episode" if self.out_of_bed_latch else "occupied echo collapsed to empty-bed baseline within exit window"
+                reason = "bed remains empty after confirmed occupancy" if self.out_of_bed_latch else "confirmed occupied echo collapsed to empty-bed baseline"
+            elif recently_occupied or self.out_of_bed_latch:
+                next_state = "uncertain"
+                reason = "empty-bed echo has not persisted long enough to confirm exit"
             else:
                 next_state = "empty_bed"
                 reason = "range matches empty-bed baseline"
+        elif not self.bed_occupancy_confirmed:
+            next_state = "uncertain"
+            reason = "bed occupancy candidate has not sustained long enough to confirm presence"
         elif near_situp:
             next_state = "sit_up"
             reason = "target moved toward ceiling-mounted sensor consistent with sitting up"
@@ -500,6 +621,9 @@ class ScenarioEngine:
             "score": round(100.0 - exit_risk, 1),
             "safety_score": round(100.0 - exit_risk, 1),
             "risk_score": round(exit_risk, 1),
+            "bed_occupancy_confirmed": bool(self.bed_occupancy_confirmed),
+            "occupied_candidate_seconds": round(self.occupied_candidate_seconds, 2),
+            "empty_candidate_seconds": round(self.empty_candidate_seconds, 2),
             "restlessness_index": round(restlessness, 1),
             "postural_activity_index": round(postural_activity, 1),
             "movement_power": round(movement_power, 3),
@@ -520,6 +644,9 @@ class ScenarioEngine:
             shape_distance = distance
         if shape_distance is not None:
             self.shape_rows.append((ts, float(shape_distance)))
+        raw_shape_distance = base.get("raw_distance") if valid_distance else None
+        if raw_shape_distance is not None:
+            self.raw_shape_rows.append((ts, float(raw_shape_distance)))
         trigger = float(cfg["trigger_depletion_cm"])
         end_threshold = float(cfg["end_depletion_cm"])
         event = None
@@ -536,11 +663,20 @@ class ScenarioEngine:
                 self.crossing_active = True
                 self.crossing_start = ts
                 pretrigger = [(row_ts, row_d) for row_ts, row_d in list(self.shape_rows) if 0.0 <= ts - row_ts <= 2.0]
+                raw_pretrigger = [(row_ts, row_d) for row_ts, row_d in list(self.raw_shape_rows) if 0.0 <= ts - row_ts <= 2.0]
                 shape_now = float(shape_distance) if shape_distance is not None else d
-                self.crossing_rows = pretrigger + [(ts, shape_now)]
+                raw_now = float(raw_shape_distance) if raw_shape_distance is not None else d
+                self.crossing_rows = list(pretrigger)
+                if not self.crossing_rows or self.crossing_rows[-1][0] != ts:
+                    self.crossing_rows.append((ts, shape_now))
+                self.crossing_raw_rows = list(raw_pretrigger)
+                if not self.crossing_raw_rows or self.crossing_raw_rows[-1][0] != ts:
+                    self.crossing_raw_rows.append((ts, raw_now))
                 self.crossing_below_since = None
             elif self.crossing_active:
                 self.crossing_rows.append((ts, float(shape_distance) if shape_distance is not None else d))
+                if raw_shape_distance is not None:
+                    self.crossing_raw_rows.append((ts, float(raw_shape_distance)))
                 if depletion <= end_threshold:
                     if self.crossing_below_since is None:
                         self.crossing_below_since = ts
@@ -641,8 +777,10 @@ class ScenarioEngine:
 
     def _complete_crossing(self, ts: float, termination: str) -> Optional[Dict[str, Any]]:
         rows = list(self.crossing_rows)
+        raw_rows = list(self.crossing_raw_rows)
         self.crossing_active = False
         self.crossing_below_since = None
+        self.crossing_raw_rows = []
         # Trim pre-trigger baseline and end-hold samples before estimating shape
         # features; otherwise the hold timer artificially moves the peak earlier.
         active_indices = [idx for idx, (_ts, value) in enumerate(rows) if self.baseline_distance - value >= max(8.0, float(self.cfg["end_depletion_cm"]) * 0.8)]
@@ -672,7 +810,18 @@ class ScenarioEngine:
         depletion_values = [value for _ts, value in depletion_rows]
         peak_depletion_wave = max(depletion_values)
         waveform_span = max(depletion_values) - min(depletion_values) if depletion_values else 0.0
-        shape_quality = _clamp(waveform_span / max(8.0, peak_depletion_wave * 0.35), 0.0, 1.0)
+        peak_index = depletion_values.index(peak_depletion_wave) if depletion_values else 0
+        before_peak = depletion_values[:peak_index + 1] or depletion_values
+        after_peak = depletion_values[peak_index:] or depletion_values
+        peak_floor = max(1e-6, peak_depletion_wave)
+        rise_ratio = _clamp((peak_depletion_wave - min(before_peak)) / peak_floor, 0.0, 1.0)
+        release_ratio = _clamp((peak_depletion_wave - min(after_peak)) / peak_floor, 0.0, 1.0)
+        # A traversal pulse must both enter and leave the beam. A step into a
+        # statically obstructed beam has a rising edge but no release; removing
+        # that obstruction has release but no rise. Neither is crossing evidence.
+        pulse_completeness = math.sqrt(max(0.0, rise_ratio) * max(0.0, release_ratio))
+        span_quality = _clamp(waveform_span / max(8.0, peak_depletion_wave * 0.35), 0.0, 1.0)
+        shape_quality = _clamp(0.78 * pulse_completeness + 0.22 * span_quality, 0.0, 1.0)
         significant = [idx for idx, (_ts, value) in enumerate(depletion_rows) if value >= peak_depletion_wave * 0.08]
         template_margin = 0.0
         corr_enter = 0.0
@@ -701,6 +850,16 @@ class ScenarioEngine:
             template_margin = 0.0
             corr_enter = 0.0
             corr_exit = 0.0
+        if raw_rows and rows:
+            start_ts = rows[0][0]
+            end_ts = rows[-1][0]
+            raw_rows = [(row_ts, value) for row_ts, value in raw_rows if start_ts <= row_ts <= end_ts]
+        peak_info = estimate_depletion_peak_count(
+            raw_rows or rows,
+            self.baseline_distance,
+            min_prominence_cm=float(self.cfg.get("overlap_peak_prominence_cm", 8.0)),
+        )
+        overlap_suspected = int(peak_info.get("peak_count") or 1) > 1
         asymmetry = _clamp(0.72 * template_margin + 0.18 * slope_asymmetry + 0.10 * peak_asymmetry, -1.0, 1.0)
         if not bool(self.cfg.get("beam_tilted_inside", True)):
             asymmetry = -asymmetry
@@ -709,7 +868,12 @@ class ScenarioEngine:
         quality = _clamp((duration / 2.5) * 0.45 + (len(rows) / 8.0) * 0.25 + direction_strength * 0.3, 0.0, 1.0)
         quality *= 0.35 + 0.65 * shape_quality
         direction_confidence = _clamp(0.35 + 0.62 * direction_strength * quality, 0.35, 0.93)
-        count_updated = direction_confidence >= float(self.cfg.get("min_direction_confidence", 0.55))
+        peak_depletion = self.baseline_distance - min(values)
+        traversal_evidence_ok = peak_depletion >= float(self.cfg.get("min_peak_depletion_cm", 45.0))
+        count_updated = direction_confidence >= float(self.cfg.get("min_direction_confidence", 0.55)) and traversal_evidence_ok
+        overlap_blocked = bool(overlap_suspected and str(self.cfg.get("overlap_policy", "abstain")).lower() == "abstain")
+        if overlap_blocked:
+            count_updated = False
         direction = direction_guess if count_updated else "ambiguous"
 
         mismatch_now = False
@@ -740,7 +904,6 @@ class ScenarioEngine:
         if self.count_mismatch_count:
             self.occupancy_confidence = min(self.occupancy_confidence, max(0.18, 0.38 - 0.06 * (self.count_mismatch_count - 1)))
 
-        peak_depletion = self.baseline_distance - min(values)
         # A max-duration flat segment means the beam remained occluded/dwelled-in
         # for the whole event window. Treat it as a blockage state rather than an
         # endless sequence of crossings. Any later non-flat completion clears the latch.
@@ -766,8 +929,19 @@ class ScenarioEngine:
             "exit_slope_cm_s": round(exit_slope, 2),
             "min_distance_cm": round(min(values), 2),
             "peak_depletion_cm": round(peak_depletion, 2),
+            "traversal_evidence_ok": bool(traversal_evidence_ok),
+            "min_peak_depletion_cm": round(float(self.cfg.get("min_peak_depletion_cm", 45.0)), 2),
             "waveform_span_cm": round(waveform_span, 2),
             "shape_quality": round(shape_quality, 3),
+            "pulse_rise_ratio": round(rise_ratio, 3),
+            "pulse_release_ratio": round(release_ratio, 3),
+            "pulse_completeness": round(pulse_completeness, 3),
+            "estimated_peak_count": int(peak_info.get("peak_count") or 1),
+            "peak_valley_dip_cm": round(float(peak_info.get("peak_valley_dip_cm") or 0.0), 2),
+            "secondary_peak_ratio": round(float(peak_info.get("secondary_peak_ratio") or 0.0), 3),
+            "multi_person_overlap_suspected": bool(overlap_suspected),
+            "overlap_blocked_count_update": bool(overlap_blocked),
+            "overlap_policy": str(self.cfg.get("overlap_policy", "abstain")),
             "static_obstruction_suspected": bool(shape_quality < 0.25),
             "termination": termination,
             "enter_count": self.enter_count,
