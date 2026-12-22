@@ -20,6 +20,7 @@ const TRUTH_LABELS_ZH = {
   empty_bed: "空床", entering: "上床", occupied_quiet: "在床·安静", occupied_moving: "在床·活动",
   sit_up_transition: "坐起转移", sit_up: "坐起", exit_transition: "离床转移", empty_after_exit: "离床后空床",
   crossing_enter: "穿越·进入", crossing_exit: "穿越·离开", occupied: "房间占用", vacant: "房间空置",
+  walkby: "短暂经过", bedside_walkby: "床边干扰", shallow_reversal: "浅层折返",
 };
 
 
@@ -107,6 +108,12 @@ const app = {
   stress: null,
   policy: null,
   activeIndex: 0,
+  activeVariantKey: "nominal",
+  variantLoadingKey: null,
+  variantRequestToken: 0,
+  adversarialCatalog: null,
+  adversarialPromise: null,
+  adversarialError: null,
   chainKey: "demand",
   time: 0,
   frameIndex: 0,
@@ -225,7 +232,18 @@ function metricLabel(key) {
 }
 
 function currentScenario() {
-  return app.scenarios[app.activeIndex];
+  const base = app.scenarios[app.activeIndex];
+  if (!base || app.activeVariantKey === "nominal") return base;
+  const variant = (base.variants || []).find((item) => item.variant_key === app.activeVariantKey);
+  if (!variant) return base;
+  return {
+    ...base,
+    ...variant,
+    title: `${base.short_title || base.title} · ${variant.title}`,
+    subtitle: variant.subtitle || base.subtitle,
+    base_title: base.title,
+    is_adversarial: true,
+  };
 }
 
 function frameAt(index = app.frameIndex) {
@@ -260,19 +278,63 @@ async function boot() {
     app.catalog = await response.json();
     app.scenarios = app.catalog.scenarios;
     if (!app.scenarios.length) throw new Error("scenario catalog is empty");
-    const frameTotal = app.scenarios.reduce((sum, scenario) => sum + (scenario.inference || []).length, 0);
+    const frameTotal = app.scenarios.reduce((sum, scenario) => sum + (scenario.inference || []).length + (scenario.variants || []).reduce((variantSum, variant) => variantSum + ((variant.inference || []).length || variant.frame_count || 0), 0), 0);
     $("#proof-frames").textContent = frameTotal.toLocaleString("zh-CN");
     $("#proof-scenarios").textContent = String(app.scenarios.length);
     renderScenarioNavigation();
     selectScenario(0, { immediate: true });
     loadStressBenchmark();
     loadPolicyCalibration();
+    primeAdversarialCatalog();
     requestAnimationFrame(tick);
   } catch (error) {
     showLoadError(error);
   }
 }
 
+
+function integrateAdversarialCatalog(catalog) {
+  const grouped = catalog.variants_by_scenario || {};
+  app.scenarios.forEach((base) => {
+    const shells = new Map((base.variants || []).map((variant) => [variant.variant_key, variant]));
+    base.variants = (grouped[base.id] || []).map((variant) => ({
+      ...(shells.get(variant.variant_key) || {}),
+      ...variant,
+    }));
+  });
+  app.adversarialCatalog = catalog;
+  app.adversarialError = null;
+  return catalog;
+}
+
+function ensureAdversarialCatalog() {
+  if (app.adversarialCatalog) return Promise.resolve(app.adversarialCatalog);
+  if (!app.adversarialPromise) {
+    app.adversarialPromise = fetch("data/scenario_adversarial.json", { cache: "no-store" })
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((catalog) => integrateAdversarialCatalog(catalog))
+      .catch((error) => {
+        app.adversarialError = error.message;
+        app.adversarialPromise = null;
+        throw error;
+      });
+  }
+  return app.adversarialPromise;
+}
+
+function primeAdversarialCatalog() {
+  const start = () => {
+    ensureAdversarialCatalog().catch(() => {
+      // The edge gallery is progressive enhancement; nominal replay stays usable
+      // even if the optional lazy payload is unavailable.
+    });
+  };
+  if ("requestIdleCallback" in window) window.requestIdleCallback(start, { timeout: 1800 });
+  else window.setTimeout(start, 700);
+}
 
 async function loadStressBenchmark() {
   try {
@@ -352,6 +414,10 @@ function bindStaticControls() {
   });
 
   bindRovingTabs($("#scenario-tabs"), ".scenario-tab", (index) => selectScenario(index));
+  bindRovingTabs($("#variant-tabs"), ".variant-tab", (index) => {
+    const tabs = $$(".variant-tab", $("#variant-tabs"));
+    if (tabs[index]) tabs[index].click();
+  });
   bindRovingTabs($("#chain-tabs"), ".chain-tab", (index, tab) => {
     app.chainKey = (CHAIN_ITEMS[index] || CHAIN_ITEMS[0])[0];
     renderChainTabs();
@@ -505,6 +571,9 @@ function selectScenario(index, options = {}) {
   const update = () => {
     const previousNormalized = currentScenario() ? app.time / currentScenario().duration : 0;
     app.activeIndex = index;
+    app.activeVariantKey = "nominal";
+    app.variantLoadingKey = null;
+    app.variantRequestToken += 1;
     const scenario = currentScenario();
     setAccent(scenario.accent);
     app.time = options.immediate ? 0 : previousNormalized * scenario.duration;
@@ -522,6 +591,68 @@ function selectScenario(index, options = {}) {
   }
 }
 
+function selectVariant(key) {
+  if (app.activeVariantKey === key && app.variantLoadingKey !== key) return;
+  const base = app.scenarios[app.activeIndex];
+  if (!base) return;
+  const requestToken = ++app.variantRequestToken;
+  const variant = (base.variants || []).find((item) => item.variant_key === key);
+  if (key !== "nominal" && !variant) return;
+
+  const applySelection = () => {
+    if (requestToken !== app.variantRequestToken) return;
+    app.variantLoadingKey = null;
+    app.activeVariantKey = key;
+    const selected = currentScenario();
+    app.time = key === "nominal" ? 0 : Math.max(0, Number(selected?.focus_ts || 0) - 1.5);
+    app.frameIndex = selected ? indexForTime(selected, app.time) : 0;
+    app.playing = true;
+    updatePlayButton();
+    renderActiveScenario();
+  };
+
+  if (key !== "nominal" && variant && !variant.series) {
+    app.variantLoadingKey = key;
+    renderVariantTabs();
+    ensureAdversarialCatalog()
+      .then(() => applySelection())
+      .catch((error) => {
+        if (requestToken !== app.variantRequestToken) return;
+        app.variantLoadingKey = null;
+        renderVariantTabs();
+        const caption = $("#scene-caption");
+        if (caption) caption.textContent = `Adversarial fixture 加载失败：${error.message}`;
+      });
+    return;
+  }
+  applySelection();
+}
+
+function renderVariantTabs() {
+  const container = $("#variant-tabs");
+  const base = app.scenarios[app.activeIndex];
+  if (!container || !base) return;
+  const variants = [
+    { variant_key: "nominal", title: "Nominal regression" },
+    ...(base.variants || []),
+  ];
+  container.innerHTML = "";
+  variants.forEach((variant) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "variant-tab";
+    button.setAttribute("role", "tab");
+    const loading = variant.variant_key === app.variantLoadingKey;
+    button.classList.toggle("loading", loading);
+    button.setAttribute("aria-selected", String(variant.variant_key === app.activeVariantKey));
+    button.setAttribute("aria-busy", String(loading));
+    button.tabIndex = variant.variant_key === app.activeVariantKey ? 0 : -1;
+    button.textContent = loading ? `${variant.title} · 加载中` : variant.title;
+    button.addEventListener("click", () => selectVariant(variant.variant_key));
+    container.appendChild(button);
+  });
+}
+
 function renderActiveScenario() {
   const scenario = currentScenario();
   $$(".scenario-tab").forEach((tab, index) => {
@@ -532,9 +663,10 @@ function renderActiveScenario() {
     card.classList.toggle("active", index === app.activeIndex);
     card.setAttribute("aria-pressed", String(index === app.activeIndex));
   });
+  renderVariantTabs();
   $("#active-title").textContent = scenario.title;
-  $("#scene-caption").textContent = scenario.subtitle;
-  $("#scene-badge").textContent = "SYNTHETIC FIXTURE";
+  $("#scene-caption").textContent = scenario.insight || scenario.subtitle;
+  $("#scene-badge").textContent = scenario.badge || "NOMINAL REGRESSION";
   $("#timeline-legend").textContent = scenario.id === "roompulse_doorway" ? "色块为穿越事件；虚线=未计数 · 底部彩条=状态" : "拖动或按 ← → 精确移动 · 底部彩条=状态";
   renderChainTabs();
   renderMetrics();
@@ -1374,8 +1506,8 @@ function drawBed(ctx, x, y, width, height, backrestAngle, accent) {
   ctx.restore();
 }
 
-function activeCrossing(scenario, time) {
-  return (scenario.truth_events || []).find((event) => typeof event.duration === "number" && time >= event.ts && time <= event.ts + event.duration + 1.2);
+function activeCrossings(scenario, time) {
+  return (scenario.truth_events || []).filter((event) => typeof event.duration === "number" && time >= event.ts && time <= event.ts + event.duration + 1.2);
 }
 
 function drawRoomScene(ctx, width, height, timeSeconds, scenario) {
@@ -1385,7 +1517,7 @@ function drawRoomScene(ctx, width, height, timeSeconds, scenario) {
   const floorY = height * 0.80;
   const beamX = width * 0.50;
   const ceilingY = height * 0.12;
-  const crossing = activeCrossing(scenario, frame.ts);
+  const crossings = activeCrossings(scenario, frame.ts);
   const baseline = frame.baseline_distance || 210;
   const distance = clamp(frame.distance || baseline, 60, 230);
   const personScale = clamp((baseline - distance) / 110, 0, 1);
@@ -1394,23 +1526,44 @@ function drawRoomScene(ctx, width, height, timeSeconds, scenario) {
   drawBeam(ctx, beamX, ceilingY + 8, beamX, floorY, 0.30, accent, frame.valid ? 1 : 0.35);
   drawSensorNode(ctx, beamX, ceilingY, accent, "DOOR");
 
-  if (crossing) {
-    const u = clamp((frame.ts - crossing.ts) / crossing.duration, 0, 1);
-    const directionSign = crossing.direction === "enter" ? 1 : -1;
-    const travel = directionSign === 1 ? u : 1 - u;
-    const personX = lerp(width * 0.24, width * 0.76, travel);
-    const scale = 0.82 + personScale * 0.24;
-    drawHumanGlyph(ctx, personX, floorY, scale, accent, "standing", 0.92);
-    const trailColor = alpha(accent, 0.16);
+  if (crossings.length) {
+    crossings.slice(0, 2).forEach((crossing, crossingIndex) => {
+      const u = clamp((frame.ts - crossing.ts) / crossing.duration, 0, 1);
+      const directionSign = crossing.direction === "enter" ? 1 : -1;
+      const travel = directionSign === 1 ? u : 1 - u;
+      const stagger = crossingIndex * directionSign * -24;
+      const personX = lerp(width * 0.24, width * 0.76, travel) + stagger;
+      const scale = (0.82 + personScale * 0.24) * (crossingIndex ? 0.92 : 1);
+      drawHumanGlyph(ctx, personX, floorY, scale, accent, "standing", crossingIndex ? 0.68 : 0.92);
+      const trailColor = alpha(accent, crossingIndex ? 0.09 : 0.16);
+      ctx.save();
+      ctx.strokeStyle = trailColor;
+      ctx.lineWidth = crossingIndex ? 6 : 9;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      const tailX = personX - directionSign * 70;
+      ctx.moveTo(tailX, floorY - 55);
+      ctx.lineTo(personX - directionSign * 18, floorY - 58);
+      ctx.stroke();
+      ctx.restore();
+    });
+    if (crossings.length > 1) {
+      ctx.save();
+      ctx.fillStyle = alpha("#ffd38a", 0.92);
+      ctx.font = "700 11px ui-sans-serif, system-ui";
+      ctx.textAlign = "center";
+      ctx.fillText("overlap evidence · not separable identity", width * 0.5, floorY - 178);
+      ctx.restore();
+    }
+  } else if (frame.crossing_active || personScale > 0.22) {
+    // Shallow reversal/static dwell has no trustworthy direction truth. Show a
+    // deliberately faint unresolved reflector instead of inventing a walker.
+    drawHumanGlyph(ctx, width * 0.50, floorY, 0.82 + personScale * 0.18, "#b69cff", "standing", 0.34 + personScale * 0.28);
     ctx.save();
-    ctx.strokeStyle = trailColor;
-    ctx.lineWidth = 9;
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    const tailX = personX - directionSign * 70;
-    ctx.moveTo(tailX, floorY - 55);
-    ctx.lineTo(personX - directionSign * 18, floorY - 58);
-    ctx.stroke();
+    ctx.fillStyle = alpha("#b69cff", 0.86);
+    ctx.font = "700 11px ui-sans-serif, system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText("unresolved reflector", width * 0.5, floorY - 174);
     ctx.restore();
   } else if (truth.truth_state === "occupied") {
     ctx.save();

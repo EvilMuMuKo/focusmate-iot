@@ -660,18 +660,135 @@ SCENARIO_COPY: Dict[str, Dict[str, Any]] = {
 }
 
 
-def build_catalog() -> Dict[str, Any]:
+def evaluate_spec(spec: Dict[str, Any], outputs: List[Dict[str, Any]], events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if spec["id"] == "desk_copilot":
+        return evaluate_desk(spec, outputs, events)
+    if spec["id"] == "nightguard_backrest":
+        return evaluate_nightguard(spec, outputs, events)
+    return evaluate_roompulse(spec, outputs, events)
+
+
+def build_adversarial_variant(spec: Dict[str, Any], variant_key: str, title: str, subtitle: str, insight: str, focus_ts: Optional[float] = None) -> Dict[str, Any]:
+    """Package a full adversarial replay so the lab can inspect edge-case evidence."""
+    outputs, events = run_engine(spec)
+    return {
+        "variant_key": variant_key,
+        "variant_of": spec["id"],
+        "title": title,
+        "subtitle": subtitle,
+        "insight": insight,
+        "badge": "ADVERSARIAL FIXTURE",
+        "duration": spec["duration"],
+        "dt": spec["dt"],
+        "series": spec["series"],
+        "inference": outputs,
+        "events": events,
+        "truth_events": spec.get("truth_events") or [],
+        "metrics": evaluate_spec(spec, outputs, events),
+        "scenario_note": spec.get("scenario_note"),
+        "focus_ts": focus_ts,
+    }
+
+
+def roompulse_variant_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep adversarial counting fixtures focused on crossing evidence.
+
+    The nominal demo compresses vacancy setback to 30 s for product exposition.
+    Overlap/reversal fixtures often start their first crossing later than that;
+    letting deep-setback appear before the event would visually mix two unrelated
+    policy questions. Use a longer setback here so the state panel remains an
+    occupancy/counting demonstration.
+    """
+    overrides = dict(spec.get("engine_overrides") or {})
+    overrides["vacancy_setback_seconds"] = 90.0
+    spec["engine_overrides"] = overrides
+    return spec
+
+
+def adversarial_variants_for(scenario_id: str) -> List[Dict[str, Any]]:
+    if scenario_id == "desk_copilot":
+        return [
+            build_adversarial_variant(
+                simulate_desk_walkby(seed=7501),
+                "brief_passerbys",
+                "路人短暂经过",
+                "4–6 秒近距离 pass-by 不得确认 occupancy",
+                "duration-confirmed occupancy 把短干扰留在 uncertain，而不是把路过者算成在座。",
+                focus_ts=20.0,
+            )
+        ]
+    if scenario_id == "nightguard_backrest":
+        return [
+            build_adversarial_variant(
+                simulate_nightguard_walkby(seed=9407),
+                "bedside_walkbys",
+                "床边短时干扰",
+                "空床旁的护理/路过 echo 不得制造 out-of-bed latch",
+                "confirmed-entry 层要求非空 echo 持续足够久；短干扰只形成候选，不形成照护语义上的在床。",
+                focus_ts=22.0,
+            ),
+            build_adversarial_variant(
+                simulate_nightguard_beam_miss(seed=9507),
+                "brief_beam_miss",
+                "短暂滚出波束",
+                "confirmed occupant 的 1.5 秒 beam miss 不得误报离床",
+                "confirmed-exit dwell 把瞬时 specular/bedding miss 与真正离床分开；系统可以 abstain，但不能 catastrophically false-alarm。",
+                focus_ts=39.5,
+            ),
+        ]
+    if scenario_id == "roompulse_doorway":
+        return [
+            build_adversarial_variant(
+                roompulse_variant_spec(simulate_roompulse_shallow_reversal(seed=8304, dt=0.25)),
+                "shallow_reversal",
+                "浅层折返",
+                "未完整穿越的浅 depletion 折返不得更新人数",
+                "traversal gate 依据 peak depth 与完整 pulse evidence 区分“靠近后折返”和真正穿越。",
+                focus_ts=50.0,
+            ),
+            build_adversarial_variant(
+                roompulse_variant_spec(simulate_roompulse_tailgating(seed=8304, dt=0.25)),
+                "tailgating_pair",
+                "同向尾随双人",
+                "双峰 overlap 被标记并阻止计数更新",
+                "系统承认 multiplicity evidence 但不能可靠拆分人数；保守 undercount 比伪造 signed count 更可审计。",
+                focus_ts=40.0,
+            ),
+            build_adversarial_variant(
+                roompulse_variant_spec(simulate_roompulse_opposite_overlap(seed=8304, dt=0.25)),
+                "opposite_overlap_high_rate",
+                "对向重叠 · 250ms",
+                "高采样下反方向重叠更可分，但仍允许 abstention",
+                "250ms fast-distance 不只是性能噱头：它让模板相位和多峰结构有足够时间分辨率。",
+                focus_ts=56.0,
+            ),
+        ]
+    return []
+
+
+def variant_shell(variant: Dict[str, Any]) -> Dict[str, Any]:
+    """Small metadata shell embedded in the initial catalog.
+
+    Full adversarial waveforms are lazy-loaded from a sibling JSON file so the
+    first paint does not pay for megabytes of edge-case replays.
+    """
+    return {
+        key: variant.get(key)
+        for key in ("variant_key", "variant_of", "title", "subtitle", "insight", "badge", "duration", "dt", "scenario_note", "focus_ts")
+        if variant.get(key) is not None
+    } | {"frame_count": len(variant.get("inference") or [])}
+
+
+def build_catalog_pair() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     specs = [simulate_desk(), simulate_nightguard(), simulate_roompulse()]
     scenarios: List[Dict[str, Any]] = []
+    adversarial_by_scenario: Dict[str, List[Dict[str, Any]]] = {}
     for spec in specs:
         outputs, events = run_engine(spec)
-        if spec["id"] == "desk_copilot":
-            metrics = evaluate_desk(spec, outputs, events)
-        elif spec["id"] == "nightguard_backrest":
-            metrics = evaluate_nightguard(spec, outputs, events)
-        else:
-            metrics = evaluate_roompulse(spec, outputs, events)
+        metrics = evaluate_spec(spec, outputs, events)
         copy = dict(SCENARIO_COPY[spec["id"]])
+        variants = adversarial_variants_for(spec["id"])
+        adversarial_by_scenario[spec["id"]] = variants
         scenarios.append({
             **copy,
             "id": spec["id"],
@@ -683,20 +800,36 @@ def build_catalog() -> Dict[str, Any]:
             "truth_events": spec["truth_events"],
             "metrics": metrics,
             "time_compression_note": spec["time_compression_note"],
+            "variants": [variant_shell(variant) for variant in variants],
         })
-    return {
+    generated_at = round(time.time(), 3)
+    catalog = {
         "schema_version": 1,
-        "generated_at": round(time.time(), 3),
+        "generated_at": generated_at,
         "generator": "focusmate.simulation",
         "semantic_boundary": "Ultrasonic range observes the nearest reflective surface in the beam; IMU observes the sensor attachment, not human joints.",
         "scenarios": scenarios,
     }
+    adversarial = {
+        "schema_version": 1,
+        "generated_at": generated_at,
+        "generator": "focusmate.simulation",
+        "lazy_loaded_by": "scenario_demos.json",
+        "variants_by_scenario": adversarial_by_scenario,
+    }
+    return catalog, adversarial
+
+
+def build_catalog() -> Dict[str, Any]:
+    return build_catalog_pair()[0]
 
 
 def write_catalog(path: Path) -> Dict[str, Any]:
-    catalog = build_catalog()
+    catalog, adversarial = build_catalog_pair()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(catalog, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    adversarial_path = path.with_name("scenario_adversarial.json")
+    adversarial_path.write_text(json.dumps(adversarial, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     return catalog
 
 

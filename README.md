@@ -40,6 +40,8 @@ FocusMate 是一个隐私优先的超声波 + IMU 智能感知原型。它不拍
 - 实时硬件 dashboard：`http://127.0.0.1:8787/`
 - Scenario Intelligence Lab：`http://127.0.0.1:8787/lab`
 
+Lab 不只播放 nominal demo：每个候选还内置 adversarial evidence fixtures（路人短经过、床边干扰、短暂滚出波束、浅层折返、同向尾随、对向重叠 250ms），用来直接审阅“为什么确认、为什么弃权、为什么阻止计数”。为保持首屏性能，`scenario_demos.json` 只嵌入轻量 fixture metadata；完整 adversarial waveform 独立为 `scenario_adversarial.json` 并在浏览器空闲/首次选择时懒加载。
+
 ## 三条候选链路与文档
 
 完整“需求—场景—设计—算法—落地—监看”档案：

@@ -117,6 +117,39 @@ await cdp.evaluate(`document.querySelector('#stage')?.scrollIntoView({block:'sta
 await sleep(500);
 await shot(width < 600 ? 'lab-mobile-stage.png' : 'lab-desktop-stage.png');
 
+const variantChecks = [];
+await cdp.evaluate(`document.querySelectorAll('.scenario-tab')[0]?.click()`);
+await sleep(450);
+await cdp.evaluate(`document.querySelectorAll('.variant-tab')[1]?.click()`);
+await sleep(520);
+variantChecks.push(await cdp.evaluate(`(() => ({
+  scenario: 'desk',
+  variantTabs: document.querySelectorAll('.variant-tab').length,
+  activeTitle: document.querySelector('#active-title')?.textContent || '',
+  badge: document.querySelector('#scene-badge')?.textContent || '',
+  selectedVariant: document.querySelector('.variant-tab[aria-selected="true"]')?.textContent || '',
+  metricTiles: document.querySelectorAll('.metric-tile').length,
+  hasUndefined: document.body.innerText.includes('undefined'),
+  hasNaN: document.body.innerText.includes('NaN'),
+}))()`));
+await shot(width < 600 ? 'lab-mobile-variant.png' : 'lab-desktop-variant.png');
+await cdp.evaluate(`document.querySelectorAll('.scenario-tab')[2]?.click()`);
+await sleep(520);
+await cdp.evaluate(`document.querySelectorAll('.variant-tab')[2]?.click()`);
+await sleep(560);
+variantChecks.push(await cdp.evaluate(`(() => ({
+  scenario: 'roompulse',
+  variantTabs: document.querySelectorAll('.variant-tab').length,
+  activeTitle: document.querySelector('#active-title')?.textContent || '',
+  badge: document.querySelector('#scene-badge')?.textContent || '',
+  selectedVariant: document.querySelector('.variant-tab[aria-selected="true"]')?.textContent || '',
+  overlapCopyVisible: document.body.innerText.includes('重叠峰'),
+  metricTiles: document.querySelectorAll('.metric-tile').length,
+  hasUndefined: document.body.innerText.includes('undefined'),
+  hasNaN: document.body.innerText.includes('NaN'),
+}))()`));
+await shot(width < 600 ? 'lab-mobile-overlap.png' : 'lab-desktop-overlap.png');
+
 const scenarioStates = [];
 for (const index of [1, 2, 0]) {
   await cdp.evaluate(`document.querySelectorAll('.scenario-tab')[${index}]?.click()`);
@@ -203,6 +236,7 @@ const report = {
   url,
   viewport: { width, height },
   initial,
+  variantChecks,
   scenarioStates,
   interaction,
   fps,
@@ -217,6 +251,9 @@ const report = {
     initial.metricTiles >= 5 && initial.signalRows >= 5 &&
     !initial.bodyHasUndefined && !initial.bodyHasNaN &&
     scenarioStates.every((s) => s.signalRows >= 5 && !s.hasUndefined && !s.hasNaN) &&
+    variantChecks.length === 2 && variantChecks.every((s) => s.metricTiles >= 5 && !s.hasUndefined && !s.hasNaN) &&
+    variantChecks[0]?.variantTabs === 2 && variantChecks[0]?.activeTitle.includes('路人') &&
+    variantChecks[1]?.variantTabs === 4 && variantChecks[1]?.activeTitle.includes('尾随') && variantChecks[1]?.overlapCopyVisible &&
     fps >= 45 && keyboard.pass && accessibilityMedia['prefers-reduced-motion'] && accessibilityMedia['prefers-reduced-transparency'] && accessibilityMedia['prefers-contrast'] &&
     errors.length === 0 && cdp.exceptions.length === 0
   ),

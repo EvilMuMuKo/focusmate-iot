@@ -735,6 +735,64 @@ main {
   line-height: 1.55;
 }
 
+.variant-strip {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 0 0 14px;
+  padding: 0 4px;
+}
+
+.variant-strip > span {
+  color: var(--faint);
+  font-size: 0.70rem;
+  font-weight: 760;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.variant-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.variant-tab {
+  padding: 8px 12px;
+  border: 1px solid rgba(255,255,255,0.10);
+  border-radius: 999px;
+  color: var(--muted);
+  background: rgba(255,255,255,0.045);
+  cursor: pointer;
+  font-size: 0.75rem;
+  transition: color 160ms ease, border-color 160ms ease, background 160ms ease, transform 160ms ease var(--spring);
+}
+
+.variant-tab:hover {
+  color: var(--ink);
+  transform: translateY(-1px);
+}
+
+@keyframes pulse-soft {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.58; }
+}
+
+.variant-tab.loading {
+  color: rgba(var(--accent-rgb), 0.92);
+  border-color: rgba(var(--accent-rgb), 0.34);
+  animation: pulse-soft 1.1s ease-in-out infinite;
+}
+
+.variant-tab[aria-selected="true"] {
+  color: var(--ink);
+  border-color: rgba(var(--accent-rgb), 0.46);
+  background: rgba(var(--accent-rgb), 0.14);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.08), 0 6px 22px rgba(var(--accent-rgb),0.10);
+}
+
 .stage-shell {
   overflow: hidden;
   border: 1px solid rgba(255,255,255,0.12);
