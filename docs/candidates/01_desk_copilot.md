@@ -147,7 +147,14 @@ S_t = P^-_{00,t} + R
 NIS_t = y_t^2 / S_t
 ```
 
-孤立 innovation 过大时拒绝更新；但如果连续多个样本同方向超限，说明更可能是真实 level transition（坐下/起身/穿越），不是孤立噪声。当前实现会 reinitialize velocity，避免旧恒速先验把估计拖向非物理距离甚至负值。这个恢复机制是原型的关键修正。
+孤立 innovation 过大时拒绝更新；但真实 level transition（坐下/起身/穿越）与孤立 specular noise 的原始证据结构不同：前者通常会让连续两个 valid raw echo 紧密一致且共同偏离旧滤波水平，后者很少如此。当前实现把
+
+```text
+|z_t - z_{t-1}| ≤ max(1.5, 0.25·hampel)
+|z_t - r̂_{t-1}| ≥ max(8.0, 1.2·hampel)
+```
+
+作为 corroborated nearest-reflector transition gate；满足时在第二个 corroborating sample reinitialize velocity，而不是多停留一个 stale-gate 样本。否则才落入连续 NIS 超限时恢复。这个恢复机制是原型的关键修正，也是 close latency 从 2.0 s 降到 1.5 s、close release false frames 从 2 降到 1 的直接原因。
 
 ### 4.3 窗口特征
 
@@ -314,8 +321,8 @@ PYTHONPATH=. ./.venv/bin/python -m focusmate.replay annotations/desk_trial01.jso
 
 - strict presence accuracy：`0.982`；
 - decision-only presence accuracy：`1.000`，coverage：`0.980`（`uncertain` 帧不计入 decision accuracy）；
-- close latency：`2.0 s`；
-- false close frames：`2`；
+- close latency：`1.5 s`；
+- false close frames：`1`；
 - false occupied frames：`0`；
 - sedentary transition events：`1`。
 

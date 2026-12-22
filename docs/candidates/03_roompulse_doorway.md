@@ -219,8 +219,8 @@ act only if expected_saving > control_cost
 
 当前 2-seed synthetic validation 结果：
 
-- 默认操作点 `confidence=0.55 / peak=45 cm`：weighted cost `17.5791`；
-- 当前最优网格点 `confidence=0.70 / peak=45 cm`：weighted cost `14.9050`；
+- 默认操作点 `confidence=0.55 / peak=45 cm`：weighted cost `17.5774`；
+- 当前最优网格点 `confidence=0.70 / peak=45 cm`：weighted cost `14.9042`；
 - 结论只应被当作工程 prior：提高方向置信度阈值能减少错误 signed count 的代价，但会增加 abstention；真实阈值必须用 labeled replay 重新拟合。
 
 这不是“自动调参完成”。它是把成本、case weight、abstention 代价和 final occupancy error 放到同一个可审计框架里，避免用单个 accuracy 数字掩盖能源控制的真实风险。
@@ -350,7 +350,7 @@ act only if expected_saving > control_cost
 - detected crossing count：`4`；
 - conditional direction accuracy：`1.000`；
 - direction abstention：`0 / 4`；
-- mean occupancy error：`0.056` 人；max：`1.0` 人；
+- mean occupancy error：`0.054` 人；max：`1.0` 人；
 - final occupancy count：`0`；
 - truth final occupancy count：`0`；
 - final occupancy error：`0`。

@@ -156,6 +156,19 @@ class ConstantVelocityKalman:
             if self.x[1] > 0.0:
                 self.x[1] = 0.0
 
+    def reset(self, ts: float, z: float, measurement_std_cm: Optional[float] = None) -> None:
+        """Reinitialize at a corroborated nearest-reflector level transition."""
+        z = float(z)
+        prior = float(self.x[0]) if self.x is not None else z
+        r_var = max(1e-6, float(measurement_std_cm or math.sqrt(self.measurement_var)) ** 2)
+        self.x = [z, 0.0]
+        self.p = [[max(9.0, r_var), 0.0], [0.0, 25.0]]
+        self.last_ts = float(ts)
+        self.last_innovation = z - prior
+        self.last_nis = 0.0
+        self.last_gated = False
+        self.consecutive_gated = 0
+
     def state(self) -> Tuple[Optional[float], float, float]:
         if self.x is None or self.p is None:
             return None, 0.0, 0.0
@@ -192,8 +205,33 @@ class RobustDistanceTracker:
         if valid and recent_valid:
             median_distance = float(statistics.median(recent_valid[-3:]))
             outlier = abs(float(raw) - median_distance) > self.hampel_cm if raw is not None else False
-            # A two/three-sample median suppresses the common alternating echo edge case.
-            self.kf.update(float(ts), median_distance)
+            # A persistent nearest-reflector transition is not the same thing as
+            # alternating specular noise. If the last two valid raw echoes agree
+            # tightly with each other but disagree with the filtered level, reset
+            # on the second corroborating sample instead of spending another
+            # sample inside the constant-velocity gate. Random one-frame outliers
+            # do not pass this agreement test.
+            valid_rows = [row for row in self.raw_window if row[2]]
+            corroborated_step = False
+            if len(valid_rows) >= 2:
+                prev_ts, prev_value, _prev_ok = valid_rows[-2]
+                cur_ts, cur_value, _cur_ok = valid_rows[-1]
+                kf_distance, _kf_velocity, _kf_variance = self.kf.state()
+                agreement_cm = max(1.5, 0.25 * self.hampel_cm)
+                transition_cm = max(8.0, 1.2 * self.hampel_cm)
+                corroborated_step = (
+                    0.0 < float(cur_ts) - float(prev_ts) <= 2.0
+                    and abs(float(cur_value) - float(prev_value)) <= agreement_cm
+                    and kf_distance is not None
+                    and abs(float(cur_value) - float(kf_distance)) >= transition_cm
+                )
+            if corroborated_step:
+                median_distance = float(raw)
+                outlier = False
+                self.kf.reset(float(ts), float(raw))
+            else:
+                # A two/three-sample median suppresses the common alternating echo edge case.
+                self.kf.update(float(ts), median_distance)
         else:
             self.kf.last_gated = False
             self.kf.last_innovation = 0.0
@@ -230,6 +268,7 @@ def window_metrics(rows: Iterable[Tuple[float, float]], now: float, seconds: flo
             "count": float(len(values)), "valid_ratio": len(values) / n_expected,
             "mean": values[0] if values else 0.0, "std": 0.0, "min": values[0] if values else 0.0,
             "max": values[0] if values else 0.0, "range": 0.0, "rms_delta": 0.0,
+            "trimmed_rms_delta": 0.0,
             "slope": 0.0, "movement_power": 0.0, "residual_rms": 0.0, "oscillation_power": 0.0,
         }
     deltas = [values[idx] - values[idx - 1] for idx in range(1, len(values))]
@@ -248,6 +287,21 @@ def window_metrics(rows: Iterable[Tuple[float, float]], now: float, seconds: flo
     residual_rms = math.sqrt(sum(r * r for r in residuals) / len(residuals)) if residuals else 0.0
     residual_deltas = [residuals[idx] - residuals[idx - 1] for idx in range(1, len(residuals))]
     oscillation_power = sum(d * d for d in residual_deltas) / duration if residual_deltas else 0.0
+    # Upper-trimmed first-difference power is a robust oscillatory-activity
+    # feature: a one/two-sample specular level jump can dominate ordinary RMS for
+    # the whole window, while sustained tossing/turning leaves many moderate
+    # deltas. Normalize irregular sampling back to the expected sample interval.
+    scaled_delta_power = []
+    for prev, cur in zip(subset, subset[1:]):
+        actual_dt = max(0.05, cur[0] - prev[0])
+        scaled_delta = (cur[1] - prev[1]) * (max(0.05, expected_dt) / actual_dt)
+        scaled_delta_power.append(scaled_delta * scaled_delta)
+    if scaled_delta_power:
+        scaled_delta_power.sort()
+        keep = max(1, math.ceil(len(scaled_delta_power) * 0.80))
+        trimmed_rms_delta = math.sqrt(sum(scaled_delta_power[:keep]) / keep)
+    else:
+        trimmed_rms_delta = 0.0
     return {
         "count": float(len(values)),
         "valid_ratio": min(1.0, len(values) / n_expected),
@@ -257,6 +311,7 @@ def window_metrics(rows: Iterable[Tuple[float, float]], now: float, seconds: flo
         "max": float(max(values)),
         "range": float(max(values) - min(values)),
         "rms_delta": float(rms_delta),
+        "trimmed_rms_delta": float(trimmed_rms_delta),
         "slope": float(slope),
         "movement_power": float(movement_power),
         "residual_rms": float(residual_rms),

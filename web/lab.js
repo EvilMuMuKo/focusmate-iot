@@ -1058,7 +1058,8 @@ function renderEvidenceChips(frame, scenario) {
     push("在床确认", frame.bed_occupancy_confirmed ? "confirmed" : "candidate", frame.bed_occupancy_confirmed ? "" : "warn");
     push("占用/空床", `${formatMetricValue(frame.occupied_candidate_seconds)}s / ${formatMetricValue(frame.empty_candidate_seconds)}s`);
     push("5s 趋势", `${formatMetricValue(frame.f5_slope)}cm/s`);
-    push("残差 RMS", `${formatMetricValue(frame.f5_residual_rms)}cm`);
+    push("稳健微动", `${formatMetricValue(frame.f5_trimmed_rms_delta)}cm`);
+    push("噪声地板", `${formatMetricValue(frame.restlessness_noise_floor_cm)}cm`);
   } else {
     push("占用置信", `${Math.round((frame.occupancy_confidence || 0) * 100)}%`);
     if ((frame.count_mismatch_count || 0) > 0) push("计数矛盾", String(frame.count_mismatch_count), "risk");

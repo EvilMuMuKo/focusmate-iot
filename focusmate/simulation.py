@@ -194,7 +194,7 @@ def simulate_nightguard(dt: float = 0.5, duration: float = 180.0, seed: int = 91
         "dt": dt,
         "series": series,
         "truth_events": truth_events,
-        "engine_overrides": {},
+        "engine_overrides": {"measurement_noise_cm": 0.5 * noise_scale},
         "time_compression_note": "夜间演示压缩为 3 分钟；真实系统关注分钟/小时级趋势。",
     }
 
@@ -234,7 +234,7 @@ def simulate_nightguard_walkby(dt: float = 0.5, duration: float = 105.0, seed: i
         "dt": dt,
         "series": series,
         "truth_events": [],
-        "engine_overrides": {},
+        "engine_overrides": {"measurement_noise_cm": 0.5 * noise_scale},
         "scenario_note": "brief caregiver/pass-by interactions beside an initially empty bed",
     }
 
@@ -265,7 +265,7 @@ def simulate_nightguard_beam_miss(dt: float = 0.5, duration: float = 88.0, seed:
         "dt": dt,
         "series": series,
         "truth_events": [],
-        "engine_overrides": {},
+        "engine_overrides": {"measurement_noise_cm": 0.45 * noise_scale},
         "scenario_note": "confirmed occupant briefly rolls out of beam without leaving bed",
     }
 
@@ -430,7 +430,7 @@ def compact_inference(result: Dict[str, Any]) -> Dict[str, Any]:
         "valid_ratio_10s", "cp_probability", "map_run_length", "cusum_alarm", "cusum_statistic", "mount_delta_deg",
         "roll", "pitch", "state_age_seconds",
         "presence_belief", "presence_confirmed", "presence_candidate_seconds", "away_candidate_seconds", "close_seconds", "sedentary_seconds",
-        "restlessness_index", "postural_activity_index", "movement_power", "residual_rms", "backrest_angle_deg",
+        "restlessness_index", "postural_activity_index", "movement_power", "residual_rms", "trimmed_rms_delta", "restlessness_noise_floor_cm", "backrest_angle_deg",
         "bed_occupancy_confirmed", "occupied_candidate_seconds", "empty_candidate_seconds",
         "baseline_distance", "depletion_cm", "enter_count", "exit_count", "occupancy_count", "occupancy_confidence", "count_mismatch_count", "occupancy_count_trusted",
         "vacancy_seconds", "energy_mode", "crossing_active", "doorway_blocked",
@@ -440,6 +440,7 @@ def compact_inference(result: Dict[str, Any]) -> Dict[str, Any]:
     # per-frame objects repeat key names hundreds of times and dominate payload size.
     feature_map = {
         "f5_residual_rms": ("features_5s", "residual_rms"),
+        "f5_trimmed_rms_delta": ("features_5s", "trimmed_rms_delta"),
         "f5_slope": ("features_5s", "slope"),
         "f10_range": ("features_10s", "range"),
         "f10_rms_delta": ("features_10s", "rms_delta"),

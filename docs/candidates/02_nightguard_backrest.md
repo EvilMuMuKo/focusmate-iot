@@ -101,35 +101,33 @@ NightGuard 复用 `RobustDistanceTracker`：
 1. valid-range/dropout audit；
 2. 三点中值/Hampel 风格异常抑制；
 3. 恒速 Kalman range+velocity；
-4. innovation gating + persistent transition recovery；
+4. innovation gating + corroborated raw-echo transition recovery；
 5. 窗口特征和 run-length change evidence。
 
-夜间数据的特点是慢趋势、长持续时间和低频大事件，因此“去趋势”比瞬时差分更重要。
+夜间数据的特点是慢趋势、长持续时间和低频大事件，因此必须把持续 oscillation、单调 level transition 和少数 specular/background echo jump 分开，而不是只看普通 RMS。
 
 ### 4.2 restlessness index
 
-原始 movement power 会把“从躺下到坐起”的大趋势也当作活动，导致指数虚高。当前实现改为使用窗口线性趋势 residual：
-
-对窗口内滤波距离 `r_i` 做最小二乘：
+原始 movement power 会把“从躺下到坐起”的大趋势也当作活动，导致指数虚高；普通 RMS 也会被 1–2 秒的 specular beam miss 污染整整一个窗口。当前实现改用**上裁剪一阶差分功率**作为振荡活动证据：
 
 ```text
-r_i ≈ a + b(t_i - t_mean)
-residual_i = r_i - (a + b(t_i - t_mean))
+δ_i = (r_i - r_{i-1}) × expected_dt / (t_i - t_{i-1})
+trimmed_rms_delta = sqrt(mean(lowest 80% of δ_i²))
+noise_floor = min(0.8, 0.48 × measurement_noise_cm)
+oscillatory_activity = clamp(
+  100 × (trimmed_rms_delta - noise_floor) / (1.55 - noise_floor),
+  0, 100
+)
 ```
 
-然后先计算一个通用的振荡活动量：
-
-```text
-residual_rms = sqrt(mean(residual_i²))
-oscillatory_activity = clamp(100 × residual_rms / 2.2, 0, 100)
-```
+这里的关键不是“更复杂的滤波”，而是估计量语义不同：持续翻身会留下许多中等幅度 delta；短暂滚出波束/背景 echo 只产生少数大跳变，落在被裁剪的上尾。`measurement_noise_cm` 优先来自空场景校准的 MAD 噪声估计，合成 stress fixture 则显式携带对应噪声尺度；安静传感器噪声因此不再被伪装成低强度 restlessness。
 
 当前语义被刻意拆开：
 
 - `restlessness_index` 只在 `occupied_quiet / occupied_moving` 这类躺卧占用状态中输出，表示翻来覆去/gross movement proxy；
 - `occupied_transition` 的 residual 主要由坐起/离床 level change 造成，因此记为转移证据，restlessness 归零；
 - `sit_up` 不是睡眠 restlessness。相同 residual 会保留为 `postural_activity_index`，用于解释坐起后的不稳定/躁动风险，但不混入睡眠 restlessness 指标；
-- 阈值 `2.2 cm` 是当前演示启发值，必须用真实夜间数据重新标定。
+- `1.55 cm/sample` full-scale 与 `0.48 × measurement_noise` noise floor 是当前合成/台架启发值，必须用真实夜间数据重新标定；它们不是临床或睡眠医学阈值。
 
 这解决了一个常见伪指标问题：如果把单调坐起趋势也算作 restlessness，系统会把“正在发生高风险转移”误报成“睡眠质量差/翻身多”，既误导 UI，也污染后续个性化 baseline。
 
@@ -141,7 +139,7 @@ oscillatory_activity = clamp(100 × residual_rms / 2.2, 0, 100)
 |---|---|---|
 | `empty_bed` | 初始/未占用空床 | range 接近 empty baseline |
 | `occupied_quiet` | 在床且低活动 | range 偏离 empty，residual 低 |
-| `occupied_moving` | 在床且活动增强 | residual RMS / range 超过阈值 |
+| `occupied_moving` | 在床且活动增强 | upper-trimmed oscillatory delta 超过噪声自适应阈值 |
 | `occupied_transition` | 在床但正在发生体位/距离 level transition | 显著 slope + run-length change evidence；不计入 restlessness |
 | `sit_up` | 坐起趋势 | range 接近 sit-up level 并持续 |
 | `out_of_bed` | 离床后床面仍为空 | occupied episode 后 echo 回到 empty baseline，latch 保持 |
@@ -300,7 +298,7 @@ PYTHONPATH=. ./.venv/bin/python -m focusmate.replay annotations/night_trial01.js
 - false exit frames：`0`；
 - sit-up detected：`true`；
 - sit-up first timestamp：约 `101 s`；
-- restlessness peak：`88.2 / 100`，发生在 `occupied_moving`；`sit_up` 帧的 restlessness 为 0，残余振荡单独作为 postural activity 解释。
+- restlessness peak：`90.5 / 100`，发生在 `occupied_moving`；安静段 synthetic sensor noise 被噪声地板压到约 0；`sit_up` 帧的 restlessness 为 0，残余振荡单独作为 postural activity 解释。
 
 当前 3-seed synthetic stress benchmark：
 
@@ -314,7 +312,7 @@ PYTHONPATH=. ./.venv/bin/python -m focusmate.replay annotations/night_trial01.js
 两个 adversarial case 的含义：
 
 1. `bedside walk-bys`：床 initially empty，两次 6–8 秒床边干扰不得确认 occupancy，也不得产生 out-of-bed latch。
-2. `brief beam miss`：confirmed occupant 短暂滚出波束 1.5 s，系统允许 abstain/uncertain，但不得误报离床。strict accuracy 较低主要来自这些诚实 abstention 帧；decision accuracy 与 coverage 必须一起读。
+2. `brief beam miss`：confirmed occupant 短暂滚出波束 1.5 s，系统允许 abstain/uncertain，但不得误报离床；恢复后也不得把少数 level jump 当作持续 restlessness。strict accuracy 较低主要来自这些诚实 abstention 帧；decision accuracy 与 coverage 必须一起读。
 
 限制：合成数据没有真实被褥吸收、多人体反射、宠物、护理人员长时间介入、床外跌倒等复杂情况。以上只是 regression evidence，不是照护场景性能证明。
 

@@ -38,6 +38,10 @@ SCENARIO_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "empty_margin_cm": 9.0,
         "situp_margin_cm": 11.0,
         "moving_rms_cm": 0.9,
+        "moving_trimmed_rms_cm": 0.42,
+        "measurement_noise_cm": 0.5,
+        "restlessness_noise_floor_ratio": 0.48,
+        "restlessness_full_scale_cm": 1.55,
         "moving_range_cm": 5.0,
         "exit_window_seconds": 10.0,
         "bed_entry_confirm_seconds": 10.0,
@@ -214,6 +218,7 @@ class ScenarioEngine:
         self.empty_candidate_seconds = 0.0
         self.backrest_baseline_pitch: Optional[float] = None
         self.out_of_bed_latch = False
+        self.measurement_noise_cm = float(self.cfg.get("measurement_noise_cm", 0.5))
 
         # RoomPulse state
         self.baseline_distance = float(self.cfg.get("baseline_distance_cm", 210.0)) if profile == "roompulse_doorway" else 0.0
@@ -309,6 +314,7 @@ class ScenarioEngine:
         roll = float(getattr(calibration, "roll_deg", 0.0))
         pitch = float(getattr(calibration, "pitch_deg", 0.0))
         self.mount_baseline = (roll, pitch)
+        self.measurement_noise_cm = max(0.15, float(getattr(calibration, "distance_noise_cm", self.measurement_noise_cm)))
         if self.profile == "desk_copilot":
             if "presence_max_cm" not in self.user_overrides:
                 self.cfg["presence_max_cm"] = max(35.0, empty * 0.60)
@@ -510,7 +516,9 @@ class ScenarioEngine:
         f10 = base["features_10s"]
         f15 = base["features_15s"]
         valid_ratio = float(base["valid_ratio_10s"])
-        moving = f5.get("residual_rms", 0.0) >= 0.48
+        noise_floor = min(0.8, float(cfg.get("restlessness_noise_floor_ratio", 0.48)) * float(self.measurement_noise_cm))
+        moving_threshold = float(cfg.get("moving_trimmed_rms_cm", 0.42)) + 0.30 * noise_floor
+        moving = f5.get("trimmed_rms_delta", 0.0) >= moving_threshold
 
         if distance is not None:
             empty_threshold = float(cfg["empty_distance_cm"]) - float(cfg["empty_margin_cm"])
@@ -578,7 +586,8 @@ class ScenarioEngine:
         event = self._set_state(ts, next_state, reason)
 
         movement_power = float(f10["movement_power"])
-        oscillatory_activity = _clamp((float(f5.get("residual_rms", 0.0)) / 2.2) * 100.0, 0.0, 100.0)
+        full_scale = max(noise_floor + 0.25, float(cfg.get("restlessness_full_scale_cm", 1.55)))
+        oscillatory_activity = _clamp(((float(f5.get("trimmed_rms_delta", 0.0)) - noise_floor) / max(0.1, full_scale - noise_floor)) * 100.0, 0.0, 100.0)
         if next_state in {"occupied_quiet", "occupied_moving"}:
             restlessness = oscillatory_activity
         else:
@@ -645,6 +654,8 @@ class ScenarioEngine:
             "postural_activity_index": round(postural_activity, 1),
             "movement_power": round(movement_power, 3),
             "residual_rms": round(float(f5.get("residual_rms", 0.0)), 3),
+            "trimmed_rms_delta": round(float(f5.get("trimmed_rms_delta", 0.0)), 3),
+            "restlessness_noise_floor_cm": round(noise_floor, 3),
             "backrest_angle_deg": round(backrest_angle, 2) if backrest_angle is not None else None,
             "intervention": intervention,
             "event": event,

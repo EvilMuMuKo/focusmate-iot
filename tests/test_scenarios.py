@@ -29,6 +29,17 @@ class RobustTrackerTests(unittest.TestCase):
         self.assertLess(abs(out.distance - 65.0), 15.0)
         self.assertGreaterEqual(out.distance, 1.0)
 
+    def test_consistent_level_transition_recovers_on_second_raw_sample(self):
+        tracker = RobustDistanceTracker()
+        values = [60.0] * 8 + [120.0, 120.0, 120.4, 119.8]
+        outputs = [tracker.update(idx * 0.5, z) for idx, z in enumerate(values)]
+        # The first jump may legitimately be ambiguous echo evidence. Once two
+        # consecutive raw samples agree at the new level, however, the tracker
+        # should treat it as a real nearest-reflector transition rather than
+        # spending another sample in the stale constant-velocity gate.
+        self.assertIsNotNone(outputs[9].distance)
+        self.assertLess(abs(outputs[9].distance - 120.0), 15.0)
+
     def test_isolated_specular_jump_is_suppressed(self):
         tracker = RobustDistanceTracker()
         values = [60.0] * 8 + [135.0] + [60.0] * 8
@@ -113,12 +124,39 @@ class ScenarioEngineTests(unittest.TestCase):
         self.assertFalse(any(event.get("state") == "out_of_bed" for event in events))
         self.assertTrue(any(out["state"] == "uncertain" for out in outputs))
 
-    def test_nightguard_brief_beam_miss_does_not_create_exit_alert(self):
+    def test_nightguard_noise_floor_suppresses_sensor_noise_but_not_body_motion(self):
+        spec = simulate_nightguard()
+        outputs, _events = run_engine(spec)
+        quiet = [out.get("restlessness_index", 0.0) for out in outputs if 35.0 <= float(out.get("ts") or 0.0) < 58.0]
+        moving = [out.get("restlessness_index", 0.0) for out in outputs if 62.0 <= float(out.get("ts") or 0.0) < 75.0]
+        self.assertTrue(quiet)
+        self.assertTrue(moving)
+        self.assertLessEqual(max(quiet), 5.0)
+        self.assertGreater(sum(moving) / len(moving), 40.0)
+        self.assertGreater(max(moving), 75.0)
+
+    def test_nightguard_brief_beam_miss_does_not_create_exit_alert_or_false_restlessness(self):
         spec = simulate_nightguard_beam_miss(seed=9507)
         outputs, events = run_engine(spec)
         self.assertNotIn("out_of_bed", [out["state"] for out in outputs])
         self.assertFalse(any(event.get("state") == "out_of_bed" for event in events))
         self.assertTrue(any(out["state"] == "uncertain" for out in outputs))
+        # A one/two-second specular beam miss is a level-transition artifact, not
+        # oscillatory sleep activity. Robust restlessness features must trim that
+        # transient instead of saturating at 100 for the next five seconds.
+        beam_rows = [out for out in outputs if 42.0 <= float(out.get("ts") or 0.0) <= 56.0]
+        self.assertTrue(beam_rows)
+        self.assertLess(max(out.get("restlessness_index", 0.0) for out in beam_rows), 10.0)
+        self.assertNotIn("occupied_moving", [out["state"] for out in beam_rows])
+
+    def test_desk_close_release_recovers_within_one_sample_after_consistent_echo(self):
+        spec = simulate_desk()
+        outputs, _events = run_engine(spec)
+        false_close_rows = [
+            (row, out) for row, out in zip(spec["series"], outputs)
+            if out["state"] == "too_close" and row["truth_state"] != "too_close"
+        ]
+        self.assertLessEqual(len(false_close_rows), 1)
 
     def test_desk_brief_passerbys_do_not_confirm_occupancy(self):
         spec = simulate_desk_walkby(seed=7501)

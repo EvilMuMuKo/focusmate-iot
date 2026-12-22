@@ -86,10 +86,12 @@ raw serial samples
 - NightGuard 改为 confirmed-entry/confirmed-exit 床状态机；床边短干扰不产生 out-of-bed latch，短暂 beam miss 不误报离床。
 - RoomPulse shallow-reversal gate、static-obstruction shape gate、multi-person peak/overlap evidence 与 abstention 已实现；同向尾随双人不再被伪装成可靠单人计数。
 - RoomPulse replay 可从标注 enter/exit 的 signed template margin 推断安装波束方向建议；cost-aware operating-point grid search 已生成 `web/data/policy_calibration.json`。
+- 共享 tracker 现在把“两个连续 raw echo 紧密一致且共同偏离滤波水平”识别为 corroborated nearest-reflector transition，在第二个 corroborating sample 恢复，而不是多停留一个 stale-gate 样本；孤立 specular jump 仍被抑制。
+- NightGuard restlessness 改为 noise-adaptive upper-trimmed delta index：短暂 beam miss 不再污染后续 5 秒窗口，安静 sensor noise 也不伪装成睡眠活动。
 - Scenario Intelligence Lab 已由浏览器 CDP 验证：桌面/移动无 console error、无 `undefined/NaN`、keyboard roving tabs 可用、reduced-motion/reduced-transparency/high-contrast media 生效，前景 rAF 约 165 fps（测试机 Chrome/1440×1000）。
 - 合成 fixture 与 stress benchmark 均已生成到 `web/data/`。
 - 真实标注数据采集与 replay 工具已实现；默认 `annotations/` 被 gitignore，避免误提交真人数据。
-- 当前单元测试：57/57 PASS。
+- 当前单元测试：60/60 PASS。
 
 ## 5. 当前 deterministic fixture 指标
 
@@ -105,18 +107,18 @@ PYTHONPATH=. ./.venv/bin/python -m unittest discover -s tests -v
 | 场景 | 指标 | 当前值 | 解释 |
 |---|---|---:|---|
 | Desk | strict / decision presence accuracy | 0.982 / 1.000 | 合成 fixture 中在座/离开帧分类；coverage 0.980 |
-| Desk | close latency | 2.0 s | 从近距离 episode 开始到确认状态；包含滤波与确认延迟 |
-| Desk | false close / false occupied frames | 2 / 0 | close 边界仍有少量帧；occupancy 不错认 |
+| Desk | close latency | 1.5 s | 从近距离 episode 开始到确认状态；包含滤波与确认延迟 |
+| Desk | false close / false occupied frames | 1 / 0 | close release 的单一边界帧仍需确认延迟；occupancy 不错认 |
 | Desk | sedentary transition events | 1 | 演示压缩时长下检测到一次低活动持续状态 |
 | NightGuard | strict / decision occupancy accuracy | 0.972 / 1.000 | coverage 0.969；abstention 不伪装成决策 |
 | NightGuard | exit latency / false exit frames | 0.5 s / 0 | confirmed-exit dwell 后的合成结果 |
 | NightGuard | sit-up detected | yes | 能在坐起过渡后进入 sit_up 状态 |
-| NightGuard | restlessness peak | 88.2 / 100 | 仍属启发式刻度，需真实夜间数据重新标定 |
+| NightGuard | restlessness peak | 90.5 / 100 | noise-adaptive robust index；仍需真实夜间数据重新标定 |
 | RoomPulse | crossing count | 4 / 4 | 合成四次穿越全部检出 |
 | RoomPulse | conditional direction accuracy | 1.000 | 只对方向置信度足够的 decision 计分；abstention 单独报告 |
 | RoomPulse | direction abstention rate | 0.000 | 当前 nominal fixture 未弃权；overlap/fast stress 会暴露弃权 |
 | RoomPulse | final occupancy error | 0 | 合成序列最终计数正确 |
-| RoomPulse | mean/max occupancy error | 0.056 / 1.0 人 | 误差主要来自穿越完成确认延迟期间的瞬时计数，不代表长期稳态偏差 |
+| RoomPulse | mean/max occupancy error | 0.054 / 1.0 人 | 误差主要来自穿越完成确认延迟期间的瞬时计数，不代表长期稳态偏差 |
 
 这些数字的价值是防止算法回归，而不是宣传材料。真实宣称必须等人体与房间采集验证。
 
