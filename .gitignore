@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local credentials and runtime state
+config.local.json
+*.local.json
+runtime_state.json
+.DS_Store
+
+# Logs
+*.log
+
+# Local verification artifacts
+.verification/

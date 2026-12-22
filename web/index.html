@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>FocusMate · 桌面专注感知</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="ambient ambient-a"></div>
+  <div class="ambient ambient-b"></div>
+
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">FM</div>
+        <div>
+          <h1>FocusMate</h1>
+          <p>非视觉桌面 presence / posture copilot</p>
+        </div>
+      </div>
+      <div class="conn-pills" aria-label="连接状态">
+        <span id="pill-sensor" class="pill warn">传感器 · 等待</span>
+        <span id="pill-cloud" class="pill warn">云端 · 等待</span>
+        <span id="pill-local" class="pill ok">本地看板 · 在线</span>
+      </div>
+    </header>
+
+    <main class="dashboard-grid">
+      <section class="panel hero-panel" aria-labelledby="score-title">
+        <div class="hero-copy">
+          <p class="eyebrow">LIVE FOCUS STATE</p>
+          <h2 id="state-label">等待传感器</h2>
+          <p id="state-subtitle" class="muted">正在建立串口轮询与云端上报链路。</p>
+          <div class="hero-actions">
+            <button id="beep-button" class="primary-button" type="button">蜂鸣器反馈测试</button>
+            <button id="music-button" class="secondary-button" type="button">硬件警告音</button>
+            <button id="preview-button" class="secondary-button" type="button">试听音高预览</button>
+            <span id="control-result" class="control-result" role="status"></span>
+          </div>
+        </div>
+        <div class="score-wrap" aria-labelledby="score-title">
+          <div id="score-ring" class="score-ring" style="--score: 0">
+            <div class="score-inner">
+              <span id="score-title" class="score-label">Focus</span>
+              <strong id="score-value">--</strong>
+              <span class="score-unit">/ 100</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel chart-panel" aria-labelledby="chart-title">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">TREND</p>
+            <h3 id="chart-title">距离与专注指数</h3>
+          </div>
+          <span id="sample-rate" class="soft-badge">--</span>
+        </div>
+        <canvas id="trend-canvas" height="230" aria-label="距离和专注指数趋势图"></canvas>
+        <div class="legend">
+          <span><i class="dot distance"></i>距离 cm</span>
+          <span><i class="dot score"></i>Focus score</span>
+        </div>
+      </section>
+
+      <section class="panel metric-panel">
+        <p class="eyebrow">DISTANCE</p>
+        <div class="metric-row">
+          <strong id="distance-value">--</strong><span>cm</span>
+        </div>
+        <p id="distance-note" class="muted">超声测距等待数据</p>
+        <div class="threshold-bar" aria-hidden="true">
+          <span class="zone close">近</span><span class="zone normal">在座</span><span class="zone away">离开</span>
+        </div>
+      </section>
+
+      <section class="panel metric-panel">
+        <p class="eyebrow">PRESENCE</p>
+        <div class="metric-row compact">
+          <strong id="presence-value">--</strong>
+        </div>
+        <p id="sedentary-value" class="muted">久坐计时 --</p>
+        <p id="movement-value" class="muted">15 秒距离波动 --</p>
+      </section>
+
+      <section class="panel metric-panel">
+        <p class="eyebrow">ENVIRONMENT</p>
+        <dl class="kv-grid">
+          <div><dt>温度</dt><dd id="temp-value">--</dd></div>
+          <div><dt>湿度</dt><dd id="humidity-value">--</dd></div>
+          <div><dt>气压</dt><dd id="pressure-value">--</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel metric-panel">
+        <p class="eyebrow">BOARD ATTITUDE</p>
+        <dl class="kv-grid">
+          <div><dt>Roll</dt><dd id="roll-value">--</dd></div>
+          <div><dt>Pitch</dt><dd id="pitch-value">--</dd></div>
+          <div><dt>Yaw</dt><dd id="yaw-value">--</dd></div>
+        </dl>
+        <p id="tilt-note" class="warning-text hidden">传感器安装倾斜；IMU 不直接测量人体姿态</p>
+      </section>
+
+      <section class="panel system-panel">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">SYSTEM</p>
+            <h3>链路诊断</h3>
+          </div>
+        </div>
+        <dl class="system-list">
+          <div><dt>MCU UID</dt><dd id="uid-value">--</dd></div>
+          <div><dt>串口</dt><dd id="port-value">--</dd></div>
+          <div><dt>设备编号</dt><dd id="device-number">--</dd></div>
+          <div><dt>上报计数</dt><dd id="uptime-value">--</dd></div>
+          <div><dt>传感器错误</dt><dd id="error-value">--</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel events-panel">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">EVENTS</p>
+            <h3>事件流</h3>
+          </div>
+        </div>
+        <ol id="event-list" class="event-list"></ol>
+      </section>
+    </main>
+
+    <footer class="footnote">
+      <strong>语义边界：</strong>IMU 的 roll/pitch/yaw 是传感器板自身姿态；人体“在座、离开、过近/趴桌”由超声距离时间序列推断。当前固件蜂鸣器为固定 4 kHz 方波，硬件警告音播放的是千本樱风格短动机节奏；“音高预览”由浏览器 WebAudio 合成，用于验证未来支持 TONE 后的旋律版本。
+    </footer>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

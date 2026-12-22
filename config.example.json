@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "device": {
+    "name": "FocusMate-STC32-<MCU_UID>",
+    "expected_uid": "<MCU_UID>",
+    "platform_device_id": "<THINGSPANEL_DEVICE_ID>"
+  },
+  "serial": {
+    "port": "auto",
+    "baud": 115200
+  },
+  "mqtt": {
+    "host": "<ECS_PUBLIC_IP>",
+    "port": 1883,
+    "username": "<THINGSPANEL_MQTT_USERNAME>",
+    "password": "<THINGSPANEL_MQTT_PASSWORD>",
+    "device_number": "<MCU_UID_OR_DEVICE_NUMBER>",
+    "client_id": "mqtt_<DEVICE_ID_PREFIX>",
+    "keepalive": 30
+  },
+  "cloud": {
+    "thingspanel_base_url": "http://<ECS_PUBLIC_IP>:8080",
+    "device_config_id": "<DEVICE_CONFIG_ID>"
+  },
+  "dashboard": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "poll_interval_ms": 1000,
+  "report_interval_ms": 2000,
+  "thresholds": {
+    "presence_max_cm": 90.0,
+    "away_min_cm": 120.0,
+    "too_close_cm": 35.0,
+    "mount_tilt_warn_deg": 12.0,
+    "sedentary_minutes": 45,
+    "absence_seconds": 8,
+    "too_close_hysteresis_cm": 3.0,
+    "presence_confirm_seconds": 1.6,
+    "warning_confirm_seconds": 2.2
+  },
+  "alert_music": {
+    "enabled": 0,
+    "pattern": "senbonzakura_warning",
+    "cooldown_seconds": 25,
+    "tone_command_enabled": 0
+  }
+}
