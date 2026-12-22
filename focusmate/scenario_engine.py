@@ -59,6 +59,7 @@ SCENARIO_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "min_peak_depletion_cm": 45.0,
         "overlap_policy": "abstain",
         "overlap_peak_prominence_cm": 8.0,
+        "overlap_peak_separation_seconds": 1.0,
     },
 }
 
@@ -125,7 +126,23 @@ def estimate_depletion_peak_count(rows: List[Tuple[float, float]], baseline_dist
             clean.append((float(ts), float(baseline_distance) - value))
     if len(clean) < 5:
         return {"peak_count": 1, "peak_valley_dip_cm": 0.0, "secondary_peak_ratio": 0.0, "peaks": []}
-    values = [value for _ts, value in clean]
+    raw_values = [value for _ts, value in clean]
+    # Multiplicity evidence should use the least-processed waveform that still
+    # suppresses impulse noise. A 3-point median preserves sub-second human-scale
+    # peak separation at 250 ms sampling while removing single-frame ultrasonic
+    # speckle that would otherwise look like a phantom extra person.
+    spacings = [b[0] - a[0] for a, b in zip(clean, clean[1:])]
+    median_spacing = float(statistics.median(spacings)) if spacings else 1.0
+    if median_spacing <= 0.3:
+        values = []
+        for idx in range(len(raw_values)):
+            window = raw_values[max(0, idx - 1):min(len(raw_values), idx + 2)]
+            values.append(float(statistics.median(window)))
+    else:
+        # At 500 ms sampling a 3-point median spans a full second and can erase
+        # the very valley that evidences tailgating. Keep the raw microshape and
+        # rely on peak-separation/prominence gates instead.
+        values = list(raw_values)
     peak_value = max(values)
     if peak_value < 20.0:
         return {"peak_count": 1, "peak_valley_dip_cm": 0.0, "secondary_peak_ratio": 0.0, "peaks": []}
@@ -858,6 +875,7 @@ class ScenarioEngine:
             raw_rows or rows,
             self.baseline_distance,
             min_prominence_cm=float(self.cfg.get("overlap_peak_prominence_cm", 8.0)),
+            separation_seconds=float(self.cfg.get("overlap_peak_separation_seconds", 1.0)),
         )
         overlap_suspected = int(peak_info.get("peak_count") or 1) > 1
         asymmetry = _clamp(0.72 * template_margin + 0.18 * slope_asymmetry + 0.10 * peak_asymmetry, -1.0, 1.0)

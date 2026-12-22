@@ -89,7 +89,7 @@ raw serial samples
 - Scenario Intelligence Lab 已由浏览器 CDP 验证：桌面/移动无 console error、无 `undefined/NaN`、keyboard roving tabs 可用、reduced-motion/reduced-transparency/high-contrast media 生效，前景 rAF 约 165 fps（测试机 Chrome/1440×1000）。
 - 合成 fixture 与 stress benchmark 均已生成到 `web/data/`。
 - 真实标注数据采集与 replay 工具已实现；默认 `annotations/` 被 gitignore，避免误提交真人数据。
-- 当前单元测试：56/56 PASS。
+- 当前单元测试：57/57 PASS。
 
 ## 5. 当前 deterministic fixture 指标
 

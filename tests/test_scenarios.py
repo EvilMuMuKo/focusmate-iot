@@ -266,6 +266,16 @@ class ScenarioEngineTests(unittest.TestCase):
         self.assertEqual(engine.occupancy_count, 0)
         self.assertFalse(engine.doorway_blocked)
 
+
+    def test_roompulse_high_rate_noise_does_not_manufacture_false_overlap(self):
+        spec = simulate_roompulse(seed=8304, dt=0.25, noise_scale=1.6, outlier_scale=1.6)
+        outputs, events = run_engine(spec)
+        crossings = [e for e in events if e.get("type") == "doorway_crossing"]
+        self.assertEqual(len(crossings), 4)
+        self.assertTrue(all(not e.get("multi_person_overlap_suspected") for e in crossings))
+        self.assertTrue(all(e.get("count_updated") for e in crossings))
+        self.assertEqual(outputs[-1]["occupancy_count"], 0)
+
     def test_roompulse_tailgating_multi_peak_blocks_count_update_as_overlap_uncertainty(self):
         spec = simulate_roompulse_tailgating(seed=8304)
         outputs, events = run_engine(spec)
@@ -273,6 +283,7 @@ class ScenarioEngineTests(unittest.TestCase):
         self.assertTrue(crossings)
         self.assertTrue(any(e.get("multi_person_overlap_suspected") for e in crossings))
         self.assertTrue(any(e.get("overlap_blocked_count_update") for e in crossings))
+        self.assertTrue(any(e.get("estimated_peak_count") == 2 for e in crossings))
         self.assertTrue(all(not e.get("count_updated") for e in crossings))
         self.assertEqual(outputs[-1]["occupancy_count"], 0)
 

@@ -1113,6 +1113,46 @@ main {
   height: 100%;
 }
 
+.timeline-tooltip {
+  position: absolute;
+  z-index: 4;
+  left: 0;
+  top: 12px;
+  min-width: 178px;
+  padding: 9px 11px;
+  border: 1px solid rgba(255,255,255,0.14);
+  border-radius: 13px;
+  color: rgba(244,247,251,0.92);
+  background: rgba(7,11,19,0.88);
+  box-shadow: 0 14px 40px rgba(0,0,0,0.42), inset 0 1px 0 rgba(255,255,255,0.08);
+  backdrop-filter: blur(14px) saturate(140%);
+  font-size: 0.72rem;
+  line-height: 1.5;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(12px, 0, 0);
+  transition: opacity 140ms ease;
+  white-space: nowrap;
+}
+
+.timeline-tooltip.visible {
+  opacity: 1;
+}
+
+.timeline-tooltip strong {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--ink);
+  font-size: 0.78rem;
+}
+
+.timeline-tooltip span {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  color: var(--muted);
+}
+
 .scrub-handle {
   position: absolute;
   top: 0;

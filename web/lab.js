@@ -46,6 +46,12 @@ const REASON_LABELS_ZH = {
   "signed doorway count indicates occupied room": "signed count 指示房间仍被占用",
   "room empty but within energy setback delay": "房间为空，但仍在节能延迟宽限期",
   "vacancy duration exceeds energy setback delay": "空置时长超过节能 setback 延迟",
+  "presence candidate has not sustained long enough to confirm occupancy": "在座候选证据尚未持续足够时间，暂不确认 occupancy",
+  "presence is fading but away dwell has not confirmed departure": "在座证据正在消退，但离开持续时长尚未确认",
+  "bed occupancy candidate has not sustained long enough to confirm presence": "床面非空候选尚未持续足够时间，暂不确认在床",
+  "empty-bed echo has not persisted long enough to confirm exit": "空床回声尚未持续足够时间，暂不确认离床",
+  "bed remains empty after confirmed occupancy": "确认在床后，床面持续回到空床 baseline",
+  "sustained flat depletion indicates doorway obstruction or someone dwelling in the beam": "持续平坦 depletion 表明门口遮挡或有人停留在波束内",
 };
 
 const COST_LABELS_ZH = {
@@ -59,12 +65,31 @@ const COST_LABELS_ZH = {
 };
 
 const METRIC_LABELS_ZH = {
-  presence_accuracy: "在座准确率", close_latency_seconds: "过近检测延迟", false_close_frames: "误报过近帧", sedentary_transition_events: "久坐转移事件", frames: "回归帧数",
-  bed_occupancy_accuracy: "在床准确率", exit_latency_seconds: "离床延迟", exit_lead_seconds: "离床提前量", exit_signed_offset_seconds: "离床 signed offset",
+  presence_accuracy: "strict 在座准确率", presence_decision_accuracy: "决策在座准确率", presence_coverage: "在座决策覆盖率", presence_abstained_frames: "在座弃权帧",
+  false_occupied_frames: "误认在座帧", close_latency_seconds: "过近检测延迟", false_close_frames: "误报过近帧", sedentary_transition_events: "久坐转移事件", frames: "回归帧数",
+  bed_occupancy_accuracy: "strict 在床准确率", bed_occupancy_decision_accuracy: "决策在床准确率", bed_occupancy_coverage: "在床决策覆盖率", bed_occupancy_abstained_frames: "在床弃权帧",
+  false_exit_frames: "误报离床帧", exit_latency_seconds: "离床延迟", exit_lead_seconds: "离床提前量", exit_signed_offset_seconds: "离床 signed offset",
   situp_detected: "坐起检出", situp_first_ts: "首次坐起时间", restlessness_peak: "活动指数峰值",
   truth_crossing_count: "真实穿越数", detected_crossing_count: "检测穿越数", direction_decision_count: "方向决策数", direction_abstention_count: "方向弃权数",
   direction_abstention_rate: "方向弃权率", direction_accuracy: "条件方向准确率", final_occupancy_count: "最终占用数", truth_final_occupancy_count: "真实最终占用",
   final_occupancy_error: "最终占用误差", mean_abs_occupancy_error: "平均占用误差", max_abs_occupancy_error: "最大占用误差", mean_completion_latency_seconds: "平均完成延迟",
+  wrong_direction_decisions: "错误方向决策", count_updating_crossing_count: "计数更新穿越", overlap_suspected_count: "疑似重叠事件", overlap_blocked_count: "重叠阻止计数",
+  static_obstruction_count: "静态遮挡事件", false_crossing_count: "虚假穿越数", truth_miss_count: "漏检穿越数", final_count_mismatch_count: "最终计数矛盾",
+};
+
+const CURATED_METRIC_KEYS = {
+  desk_copilot: [
+    "presence_accuracy", "presence_decision_accuracy", "presence_coverage", "false_occupied_frames",
+    "close_latency_seconds", "false_close_frames", "sedentary_transition_events", "frames",
+  ],
+  nightguard_backrest: [
+    "bed_occupancy_accuracy", "bed_occupancy_decision_accuracy", "bed_occupancy_coverage", "false_exit_frames",
+    "exit_latency_seconds", "situp_detected", "restlessness_peak", "frames",
+  ],
+  roompulse_doorway: [
+    "truth_crossing_count", "detected_crossing_count", "direction_accuracy", "direction_abstention_rate",
+    "final_occupancy_error", "mean_abs_occupancy_error", "overlap_blocked_count", "mean_completion_latency_seconds",
+  ],
 };
 
 const CHAIN_ITEMS = [
@@ -348,11 +373,14 @@ function bindStaticControls() {
     if (!currentScenario()) return;
     timelineWrap.setPointerCapture(event.pointerId);
     app.scrubbing = true;
+    updateTimelineTooltip(event);
     scrubToPointer(event);
   });
   timelineWrap.addEventListener("pointermove", (event) => {
+    updateTimelineTooltip(event);
     if (app.scrubbing) scrubToPointer(event);
   });
+  timelineWrap.addEventListener("pointerleave", () => hideTimelineTooltip());
   const finishScrub = (event) => {
     if (!app.scrubbing) return;
     app.scrubbing = false;
@@ -361,9 +389,54 @@ function bindStaticControls() {
   timelineWrap.addEventListener("pointerup", finishScrub);
   timelineWrap.addEventListener("pointercancel", finishScrub);
 
+  window.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight"].includes(event.key) || event.metaKey || event.ctrlKey || event.altKey) return;
+    const interactive = event.target && event.target.closest && event.target.closest("input, textarea, select, button, a, [role='tab']");
+    if (interactive) return;
+    const scenario = currentScenario();
+    if (!scenario) return;
+    event.preventDefault();
+    const frames = event.shiftKey ? 10 : 1;
+    const direction = event.key === "ArrowRight" ? 1 : -1;
+    app.time = clamp(app.time + direction * frames * scenario.dt, 0, scenario.duration);
+    app.frameIndex = indexForTime(scenario, app.time);
+    app.playing = false;
+    updatePlayButton();
+    updateTimelineDom(true);
+  });
+
   window.addEventListener("resize", () => {
     app.needsStaticRender = true;
   }, { passive: true });
+}
+
+function updateTimelineTooltip(event) {
+  const scenario = currentScenario();
+  const tooltip = $("#timeline-tooltip");
+  if (!scenario || !tooltip) return;
+  const wrap = $("#timeline-wrap");
+  const rect = wrap.getBoundingClientRect();
+  const u = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+  const time = u * scenario.duration;
+  const index = indexForTime(scenario, time);
+  const frame = frameAt(index);
+  const sample = truthAt(index);
+  if (!frame || !sample) return;
+  const localX = clamp(event.clientX - rect.left, 8, Math.max(8, rect.width - 196));
+  const localY = clamp(event.clientY - rect.top - 12, 8, Math.max(8, rect.height - 92));
+  const state = frame.state_label || STATE_LABELS_ZH[frame.state] || frame.state || "—";
+  tooltip.innerHTML = `
+    <strong>${escapeHtml(formatSeconds(frame.ts))} · ${escapeHtml(state)}</strong>
+    <span><em>raw</em><b>${escapeHtml(formatMetricValue(sample.distance))} cm</b></span>
+    <span><em>filtered</em><b>${escapeHtml(formatMetricValue(frame.distance))} cm</b></span>
+    <span><em>change</em><b>${escapeHtml(formatMetricValue(frame.cp_probability))} posterior</b></span>`;
+  tooltip.style.transform = `translate3d(${Math.round(localX + 12)}px, ${Math.round(localY)}px, 0)`;
+  tooltip.classList.add("visible");
+}
+
+function hideTimelineTooltip() {
+  const tooltip = $("#timeline-tooltip");
+  if (tooltip) tooltip.classList.remove("visible");
 }
 
 function scrubToPointer(event) {
@@ -462,7 +535,7 @@ function renderActiveScenario() {
   $("#active-title").textContent = scenario.title;
   $("#scene-caption").textContent = scenario.subtitle;
   $("#scene-badge").textContent = "SYNTHETIC FIXTURE";
-  $("#timeline-legend").textContent = scenario.id === "roompulse_doorway" ? "色块为检测穿越事件；虚线表示未更新计数" : "拖动画面或按 ← → 精确移动";
+  $("#timeline-legend").textContent = scenario.id === "roompulse_doorway" ? "色块为穿越事件；虚线=未计数 · 底部彩条=状态" : "拖动或按 ← → 精确移动 · 底部彩条=状态";
   renderChainTabs();
   renderMetrics();
   renderEvents();
@@ -508,15 +581,24 @@ function renderMetrics() {
   const scenario = currentScenario();
   const container = $("#metric-grid");
   container.innerHTML = "";
-  Object.entries(scenario.metrics)
-    .filter(([, value]) => typeof value !== "object")
-    .slice(0, 8)
-    .forEach(([key, value]) => {
-      const tile = document.createElement("div");
-      tile.className = "metric-tile";
-      tile.innerHTML = `<span>${escapeHtml(formatMetricValue(value))}</span><small>${escapeHtml(metricLabel(key))}</small>`;
-      container.appendChild(tile);
-    });
+  const preferred = CURATED_METRIC_KEYS[scenario.id] || [];
+  const seen = new Set();
+  const entries = [];
+  preferred.forEach((key) => {
+    if (Object.prototype.hasOwnProperty.call(scenario.metrics, key) && typeof scenario.metrics[key] !== "object") {
+      entries.push([key, scenario.metrics[key]]);
+      seen.add(key);
+    }
+  });
+  Object.entries(scenario.metrics).forEach(([key, value]) => {
+    if (!seen.has(key) && typeof value !== "object" && entries.length < 8) entries.push([key, value]);
+  });
+  entries.slice(0, 8).forEach(([key, value]) => {
+    const tile = document.createElement("div");
+    tile.className = "metric-tile";
+    tile.innerHTML = `<span>${escapeHtml(formatMetricValue(value))}</span><small>${escapeHtml(metricLabel(key))}</small>`;
+    container.appendChild(tile);
+  });
 }
 
 function describeEvent(event) {
@@ -580,6 +662,9 @@ function renderStressBenchmark() {
     high_noise_outliers: "高噪声 + 镜面跳变",
     dropout_bursts: "连续回声丢失",
     noise_plus_dropout_bursts: "噪声 + 连续丢失",
+    brief_passerbys: "路人短暂经过",
+    bedside_walkbys: "床边短时干扰",
+    brief_beam_miss: "短暂滚出波束",
     fast_crossing: "快速穿越 · 0.5s",
     fast_crossing_high_rate: "快速穿越 · 0.25s",
     slow_crossing: "慢速穿越",
@@ -596,11 +681,13 @@ function renderStressBenchmark() {
     let primary = null;
     let detail = "";
     if (scenario.id === "desk_copilot") {
-      primary = aggregate.presence_accuracy?.mean;
-      detail = `false close ${formatMetricValue(aggregate.false_close_frames?.mean)}`;
+      primary = aggregate.presence_decision_accuracy?.mean ?? aggregate.presence_accuracy?.mean;
+      const coverage = aggregate.presence_coverage?.mean;
+      detail = `strict ${Math.round((aggregate.presence_accuracy?.mean || 0) * 100)}% · coverage ${Math.round((coverage || 0) * 100)}% · false occ ${formatMetricValue(aggregate.false_occupied_frames?.mean)}`;
     } else if (scenario.id === "nightguard_backrest") {
-      primary = aggregate.bed_occupancy_accuracy?.mean;
-      detail = `min ${formatMetricValue(aggregate.bed_occupancy_accuracy?.min)}`;
+      primary = aggregate.bed_occupancy_decision_accuracy?.mean ?? aggregate.bed_occupancy_accuracy?.mean;
+      const coverage = aggregate.bed_occupancy_coverage?.mean;
+      detail = `strict ${Math.round((aggregate.bed_occupancy_accuracy?.mean || 0) * 100)}% · coverage ${Math.round((coverage || 0) * 100)}% · false exit ${formatMetricValue(aggregate.false_exit_frames?.mean)}`;
     } else {
       primary = aggregate.direction_accuracy?.mean;
       const abstain = aggregate.direction_abstention_rate?.mean;
@@ -626,7 +713,7 @@ function renderStressBenchmark() {
   }
   const stressNote = scenario.id === "roompulse_doorway"
     ? "conditional accuracy 只在方向置信度足够时计入；ambiguous/abstention 单独报告。多人重叠单点超声不可完备分辨：系统优先标记重叠/弃权，而不是伪造计数；阵列或毫米波是硬件升级路径。"
-    : "压力屏显示固定 seed 下的均值/最差值，用于暴露阈值脆弱性和传感器健康退化；不能替代真实人体/真实安装数据。";
+    : "压力屏主条显示 decision-only accuracy，detail 同时给出 strict accuracy 与 coverage：弃权不是错误，但会降低覆盖率。固定 seed 的合成压力只能暴露阈值脆弱性和传感健康退化，不能替代真实人体/真实安装数据。";
   target.innerHTML = rows.map((row) => `
     <div class="stress-row">
       <span class="stress-case">${escapeHtml(row.label)}</span>
@@ -831,9 +918,13 @@ function renderEvidenceChips(frame, scenario) {
   if (frame.cusum_alarm) push("CUSUM", "drift", "warn");
   if ((frame.mount_delta_deg || 0) >= 5) push("安装偏移", `${formatMetricValue(frame.mount_delta_deg)}°`, (frame.mount_delta_deg || 0) >= 10 ? "risk" : "warn");
   if (scenario.id === "desk_copilot") {
+    push("占用确认", frame.presence_confirmed ? "confirmed" : "candidate", frame.presence_confirmed ? "" : "warn");
+    push("候选/离开", `${formatMetricValue(frame.presence_candidate_seconds)}s / ${formatMetricValue(frame.away_candidate_seconds)}s`);
     push("近距离", `${formatMetricValue(frame.close_seconds)}s`);
     push("10s 微动", `${formatMetricValue(frame.f10_rms_delta)}cm`);
   } else if (scenario.id === "nightguard_backrest") {
+    push("在床确认", frame.bed_occupancy_confirmed ? "confirmed" : "candidate", frame.bed_occupancy_confirmed ? "" : "warn");
+    push("占用/空床", `${formatMetricValue(frame.occupied_candidate_seconds)}s / ${formatMetricValue(frame.empty_candidate_seconds)}s`);
     push("5s 趋势", `${formatMetricValue(frame.f5_slope)}cm/s`);
     push("残差 RMS", `${formatMetricValue(frame.f5_residual_rms)}cm`);
   } else {
@@ -1385,6 +1476,15 @@ function drawDoorway(ctx, width, height, floorY, beamX, ceilingY, accent) {
   ctx.restore();
 }
 
+function stateStripColor(state) {
+  if (["out_of_bed", "mount_check", "doorway_blocked"].includes(state)) return "#ff7d9a";
+  if (["too_close", "sedentary", "sit_up", "occupied_moving", "crossing"].includes(state)) return "#ffd38a";
+  if (["uncertain", "initializing"].includes(state)) return "#b69cff";
+  if (["away", "empty_bed", "vacant_grace", "vacant_setback"].includes(state)) return "#6d7d94";
+  if (["occupied_transition", "occupied"].includes(state)) return "#69d2ff";
+  return "#7ef0c1";
+}
+
 function drawTimeline() {
   const canvas = $("#timeline-canvas");
   const ctx = fitCanvas(canvas, app.timelineSize);
@@ -1511,9 +1611,13 @@ function drawTimeline() {
     ctx.restore();
   }
 
-  // Change posterior strip.
-  const stripY = plot.y + plot.h * 0.80;
-  const stripH = plot.h * 0.16;
+  // Change posterior strip plus a compact inferred-state ribbon. The ribbon is
+  // intentionally small: it aligns decisions with waveform evidence without
+  // pretending that the state machine is the physical measurement itself.
+  const stripY = plot.y + plot.h * 0.78;
+  const stripH = plot.h * 0.13;
+  const stateY = plot.y + plot.h * 0.925;
+  const stateH = plot.h * 0.045;
   ctx.save();
   ctx.fillStyle = "rgba(255,255,255,0.035)";
   roundedRect(ctx, plot.x, stripY, plot.w, stripH, 8);
@@ -1532,6 +1636,30 @@ function drawTimeline() {
   cpGradient.addColorStop(1, alpha("#b69cff", 0.02));
   ctx.fillStyle = cpGradient;
   ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.36)";
+  ctx.font = "9px ui-sans-serif, system-ui";
+  ctx.textAlign = "left";
+  ctx.fillText("ΔP", 8, stripY + stripH - 3);
+  ctx.restore();
+
+  // Inferred-state ribbon. Contiguous runs make abstention and risk states
+  // visible as temporal evidence rather than isolated text events.
+  ctx.save();
+  roundedRect(ctx, plot.x, stateY, plot.w, stateH, 5);
+  ctx.fillStyle = "rgba(255,255,255,0.035)";
+  ctx.fill();
+  scenario.inference.forEach((sample, index) => {
+    const next = scenario.inference[index + 1];
+    const x0 = xFor(sample.ts);
+    const x1 = next ? xFor(next.ts) : xFor(Math.min(scenario.duration, sample.ts + scenario.dt));
+    const color = stateStripColor(sample.state);
+    ctx.fillStyle = alpha(color, sample.state === "uncertain" ? 0.64 : 0.78);
+    ctx.fillRect(x0, stateY, Math.max(1, x1 - x0), stateH);
+  });
+  ctx.fillStyle = "rgba(255,255,255,0.42)";
+  ctx.font = "9px ui-sans-serif, system-ui";
+  ctx.textAlign = "left";
+  ctx.fillText("state", 4, stateY + stateH - 1);
   ctx.restore();
 
   // Current cursor.

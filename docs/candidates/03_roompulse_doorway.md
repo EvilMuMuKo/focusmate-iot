@@ -161,6 +161,8 @@ count_updated = false
 
 当前默认 `overlap_policy=abstain`：如果同向尾随两人合并成一个双峰事件，系统会标记 overlap 并拒绝计数，而不是把两人错算成一人或随机猜方向。这会故意产生 undercount——例如合成 tailgating case 的 final occupancy error 为 2——但在能源控制成本矩阵里，**可审计的保守缺计数**通常比错误 signed count 更容易被人工 correction/后续传感器补救。并排或反方向重叠仍可能在低频采样下不可分；这不是已解决问题，而是被显式暴露的语义边界。
 
+overlap detector 本身也必须抗噪声：当前实现只在 250 ms 级高采样波形上使用 3 点 median 抑制单帧 speckle，并用默认 1 s 的最小 peak separation 合并过近局部峰；在 500 ms 采样下不过度平滑，因为那会抹掉真实尾随波谷。回归用例覆盖了“高噪声单人穿越不得伪造 overlap”和“尾随双人仍需 block count update”两个方向，避免只优化一侧。
+
 计数更新：
 
 ```text
@@ -217,8 +219,8 @@ act only if expected_saving > control_cost
 
 当前 2-seed synthetic validation 结果：
 
-- 默认操作点 `confidence=0.55 / peak=45 cm`：weighted cost `22.4949`；
-- 当前最优网格点 `confidence=0.70 / peak=45 cm`：weighted cost `19.8208`；
+- 默认操作点 `confidence=0.55 / peak=45 cm`：weighted cost `17.5791`；
+- 当前最优网格点 `confidence=0.70 / peak=45 cm`：weighted cost `14.9050`；
 - 结论只应被当作工程 prior：提高方向置信度阈值能减少错误 signed count 的代价，但会增加 abstention；真实阈值必须用 labeled replay 重新拟合。
 
 这不是“自动调参完成”。它是把成本、case weight、abstention 代价和 final occupancy error 放到同一个可审计框架里，避免用单个 accuracy 数字掩盖能源控制的真实风险。
@@ -261,7 +263,7 @@ act only if expected_saving > control_cost
 | baseline/depletion | `ScenarioEngine._update_roompulse` | 已实现第一版 |
 | event segmentation | `ScenarioEngine._complete_crossing` | 已实现 |
 | direction template | `_triangle_template` + Pearson correlation | 已实现 |
-| overlap evidence | `estimate_depletion_peak_count` + overlap abstention | 已实现；只估计 multiplicity evidence，不声称可靠人数识别 |
+| overlap evidence | `estimate_depletion_peak_count` + rate-adaptive impulse suppression + overlap abstention | 已实现；只估计 multiplicity evidence，不声称可靠人数识别 |
 | orientation audit | `infer_beam_orientation` in replay | 已实现；用标注 enter/exit 的 signed template margin 给出安装方向建议 |
 | occupancy counter | `enter_count/exit_count/occupancy_count` + mismatch/reset | 已实现；空房 exit 不再静默 clamp |
 | policy calibration | `focusmate.policy_calibration` | 已实现 synthetic cost-aware grid search |
