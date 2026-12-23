@@ -38,6 +38,23 @@ class SerialGateway:
         self.timeout = float(timeout)
         self.port: Optional[str] = None
         self.serial: Optional[serial.Serial] = None
+        # Ports that produced no valid sensor traffic or a wrong UID are
+        # avoided on re-detection. Entries expire so a re-enumerating device
+        # can still be rediscovered if its path changes back.
+        self.port_blacklist: Dict[str, float] = {}
+
+    def blacklist_port(self, port: Optional[str], seconds: float = 45.0) -> None:
+        if port:
+            self.port_blacklist[port] = time.monotonic() + float(seconds)
+
+    def _blacklisted(self, device: str) -> bool:
+        expiry = self.port_blacklist.get(device)
+        if expiry is None:
+            return False
+        if time.monotonic() > expiry:
+            self.port_blacklist.pop(device, None)
+            return False
+        return True
 
     @staticmethod
     def list_ports() -> List[Dict[str, str]]:
@@ -53,8 +70,13 @@ class SerialGateway:
             })
         return rows
 
+    # System noise ports that must never be opened as sensor links. macOS
+    # exposes cu.debug-console / cu.incoming and bluetooth serial artifacts in
+    # the same namespace; grabbing them silently wedges the data pipeline.
+    NEVER_DEVICES = ("debug-console", "incoming", "bluetooth", "wlan")
+
     @classmethod
-    def detect_port(cls) -> Optional[str]:
+    def detect_port(cls, blacklist: Optional[Dict[str, float]] = None) -> Optional[str]:
         rows = cls.list_ports()
         def score(row: Dict[str, Any]) -> int:
             text = " ".join(str(row.get(k) or "") for k in ("device", "description", "manufacturer", "product")).lower()
@@ -68,16 +90,28 @@ class SerialGateway:
             if "usb serial" in text:
                 value += 2
             return value
-        if not rows:
+        candidates = []
+        for row in rows:
+            device = row.get("device", "")
+            lowered = device.lower()
+            if any(tag in lowered for tag in cls.NEVER_DEVICES):
+                continue
+            if blacklist and device in blacklist and time.monotonic() < blacklist[device]:
+                continue
+            candidates.append((score(row), row))
+        if not candidates:
             return None
-        best = max(rows, key=score)
-        return best["device"] if score(best) > 0 else rows[0]["device"]
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        best_score, best = candidates[0]
+        # No blind fallback: a low-confidence port is worse than no port,
+        # because opening the wrong device makes the pipeline silently dead.
+        return best["device"] if best_score >= 2 else None
 
     def open(self) -> str:
         self.close()
         port = self.requested_port
         if not port or port == "auto":
-            detected = self.detect_port()
+            detected = self.detect_port(blacklist=self.port_blacklist)
             if not detected:
                 raise SerialGatewayError("no USB serial port found")
             port = detected

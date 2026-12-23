@@ -458,10 +458,11 @@ function buildDeskStage(scene3) {
   g.add(back);
   world.add(g);
 
-  // rear-mount deployment: node sits behind-left of the chair back, firing
-  // forward across the occupant's back toward the desk — matching the real
-  // installation. lean articulation therefore reads naturally along -z.
-  const beam = new BeamRig(world, { origin: V3(-0.34, 1.08, 1.62), dir: V3(0.16, -0.1, -1), len: 3.4, halfAngle: 0.115 });
+  // rear-mount deployment as physically installed: the node sits on the
+  // desk's rear-left corner (desk top y=0.74, rear edge z~0.7) and fires
+  // back-and-up toward the occupant's left back — ~40cm free path, matching
+  // the real measured geometry. lean articulation reads naturally along z.
+  const beam = new BeamRig(world, { origin: V3(-0.42, 0.78, 0.62), dir: V3(0.28, 0.34, 0.9), len: 3.4, halfAngle: 0.115 });
   const figure = new ParticleFigure(world, seatedPose());
   figure.points.position.set(0, 0, 1.16);
 
@@ -733,7 +734,8 @@ export class PresenceScene {
     beam.uniforms.uTime.value = t;
     beam.uniforms.uColor.value.copy(this.accent);
     beam.uniforms.uReflectZ.value = distM;
-    beam.uniforms.uIntensity.value = 0.85 + conf * 0.4 + this.validFlash * 0.9;
+    const echoValid = this.data.distanceM !== null && this.data.distanceM !== undefined;
+    beam.uniforms.uIntensity.value = (echoValid ? 0.85 : 0.34) + conf * 0.4 * (echoValid ? 1 : 0.4) + this.validFlash * 0.9;
     beam.pivot.quaternion.copy(beam.baseQuat);
     if (Math.abs(tilt) > 0.01 && this.scenarioId === "desk") {
       const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(tilt * 0.13, tilt * 0.08, 0));

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import queue
 import signal
 import sys
@@ -172,6 +173,7 @@ class FocusMateBridge:
         self.device_uid = ""
         self.device_online = False
         self._serial_retry_at = 0.0
+        self._port_dead_since: Optional[float] = None
         self._mqtt_was_connected = False
         self._last_attr_report = 0.0
         self._key_edge: Dict[str, Any] = {}
@@ -405,9 +407,28 @@ class FocusMateBridge:
         sample["fast_distance_frame"] = True
         return sample
 
+    def _drop_serial_port(self, reason: str, blacklist_seconds: float = 0.0) -> bool:
+        port = self.serial.port
+        if blacklist_seconds:
+            self.serial.blacklist_port(port, blacklist_seconds)
+        self.serial.close()
+        self.state.set_connection("serial", False, reason, port=port)
+        self.state.add_event("warning", "Serial port dropped", {"port": port, "reason": reason})
+        self._serial_retry_at = time.monotonic() + 1.0
+        self._mark_sensor_online(False)
+        self._port_dead_since = None
+        return False
+
     def _poll_once(self) -> bool:
         if not self._ensure_serial():
             return False
+        # Re-enumeration watchdog: after unplug/replug the device node moves
+        # (usbmodem1101 -> usbmodem2101). Writes to the stale handle can keep
+        # "succeeding" forever on macOS, so existence of the node is the only
+        # trustworthy liveness probe.
+        current_port = self.serial.port
+        if current_port and current_port.startswith("/dev/") and not os.path.exists(current_port):
+            return self._drop_serial_port("device_node_vanished")
         try:
             sample = self._sample_fast_distance_frame() if self.fast_distance_enabled else self.serial.sample(include_motion=True)
         except Exception as exc:
@@ -417,6 +438,25 @@ class FocusMateBridge:
             self._serial_retry_at = time.monotonic() + 3.0
             self._mark_sensor_online(False)
             return False
+
+        # Liveness watchdog: a port that never answers uid/environment queries
+        # is the wrong device regardless of what detection scored. Blacklist
+        # it so re-detection moves on instead of oscillating on the dead port.
+        core_alive = bool(sample.get("uid")) or sample.get("temperature") is not None
+        if core_alive:
+            self._port_dead_since = None
+        else:
+            if self._port_dead_since is None:
+                self._port_dead_since = time.monotonic()
+            elif time.monotonic() - self._port_dead_since > 6.0:
+                return self._drop_serial_port("no_sensor_traffic", blacklist_seconds=45.0)
+
+        # UID gate: when the deployment pins an expected UID, a mismatching
+        # device is by definition the wrong board on the wrong port.
+        expected_uid = str((self.config.get("device") or {}).get("expected_uid") or "").strip().upper()
+        uid = str(sample.get("uid") or "").strip().upper()
+        if expected_uid and uid and uid != expected_uid:
+            return self._drop_serial_port("uid_mismatch", blacklist_seconds=60.0)
 
         uid = str(sample.get("uid") or "")
         if uid:
