@@ -14,6 +14,9 @@ let demoData = null;
 let demoClock = { t: 0, last: 0 };
 let currentTab = "desk";
 const SCENARIO_IDS = { desk: "desk_copilot", night: "nightguard_backrest", room: "roompulse_doorway" };
+// replay offsets drop the viewer straight into the narrative rise:
+// presence forms within seconds, then the story unfolds on its own
+const SCENARIO_OFFSETS = { desk: 32, night: 94, room: 25 };
 
 function fmt(value, digits, suffix) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
@@ -152,6 +155,7 @@ async function pollState() {
     fetchFailures += 1;
     if (fetchFailures >= 3 && !demoMode) {
       demoMode = true;
+      demoClock.t = SCENARIO_OFFSETS[currentTab] || 0;
       try { await loadDemoData(); } catch (e) { console.error("demo load failed", e); }
       applyModeLabels();
     }
@@ -492,7 +496,7 @@ function bindControls() {
       if (currentTab !== "desk" || demoMode) {
         try { await loadDemoData(); } catch (e) { console.error(e); }
       }
-      demoClock.t = 0;
+      demoClock.t = SCENARIO_OFFSETS[currentTab] || 0;
       applyModeLabels();
     });
   });
@@ -509,6 +513,7 @@ const forceDemo = new URLSearchParams(location.search).has("demo");
 
 async function boot() {
   bindControls();
+  demoClock.t = SCENARIO_OFFSETS.desk;
   if (isStaticHost || forceDemo) {
     demoMode = true;
     fetchFailures = 99;
