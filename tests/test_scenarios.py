@@ -391,6 +391,29 @@ class ScenarioEngineTests(unittest.TestCase):
         tail = [o["state"] for o in outs[-20:]]
         self.assertNotIn("posture_strain", tail)
 
+    def _drive_desktop_desk(self, distances, dt=0.5):
+        engine = ScenarioEngine("desk_copilot", overrides={"mount_mode": "desktop"})
+        ts = 1000.0
+        outs = []
+        for d in distances:
+            out = engine.update({"sample_ts": ts, "distance": d, "roll": 0.0, "pitch": 1.0, "yaw": 90.0})
+            outs.append(out)
+            ts += dt
+        return outs
+
+    def test_desktop_hands_away_is_benign_not_strain(self):
+        # Typing at 22cm, resting hands-off at 40cm: the positive deviation of
+        # resting must never raise posture strain in desktop geometry.
+        rows = [22.5] * 120 + [40.0] * 120 + [22.5] * 40
+        outs = self._drive_desktop_desk(rows)
+        self.assertNotIn("posture_strain", [o["state"] for o in outs])
+
+    def test_desktop_sustained_hunch_raises_strain(self):
+        rows = [30.0] * 120  # baseline around 30
+        rows += [30.0 - 14.0] * 40  # chest/face drops into beam, sustained
+        outs = self._drive_desktop_desk(rows)
+        self.assertIn("posture_strain", [o["state"] for o in outs])
+
     def test_front_mount_absolute_close_threshold_preserved(self):
         # Legacy front-mount semantics unchanged: no baseline logic interferes.
         engine = ScenarioEngine("desk_copilot")

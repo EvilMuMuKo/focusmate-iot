@@ -194,6 +194,7 @@ function presenceCoherence(snap) {
 
 let prevInnovation = 0;
 const debugLean = (() => { const v = new URLSearchParams(location.search).get("lean"); return v === null ? null : Number(v) * 26; })();
+const debugHands = (() => { const v = new URLSearchParams(location.search).get("hands"); return v === null ? null : Number(v); })();
 function driveScene(snap) {
   if (!scene) return;
   const sc = snap.scenario || {};

@@ -81,8 +81,8 @@ function seatedPose() {
     { count: 1500, zone: 1, sample: capsuleY(0, 0.52, 1.0, 0, 0.15, 0.12) },
     { count: 260, zone: 2, sample: limbP(-0.14, 0.98, 0, -0.2, 0.74, -0.06, 0.045) },
     { count: 260, zone: 2, sample: limbP(0.14, 0.98, 0, 0.2, 0.74, -0.06, 0.045) },
-    { count: 260, zone: 2, sample: limbP(-0.2, 0.74, -0.06, -0.16, 0.72, -0.34, 0.038) },
-    { count: 260, zone: 2, sample: limbP(0.2, 0.74, -0.06, 0.16, 0.72, -0.34, 0.038) },
+    { count: 260, zone: 3, sample: limbP(-0.2, 0.74, -0.06, -0.16, 0.72, -0.34, 0.038) },
+    { count: 260, zone: 3, sample: limbP(0.2, 0.74, -0.06, 0.16, 0.72, -0.34, 0.038) },
     { count: 420, zone: 2, sample: limbP(-0.09, 0.48, 0.02, -0.1, 0.46, -0.34, 0.062) },
     { count: 420, zone: 2, sample: limbP(0.09, 0.48, 0.02, 0.1, 0.46, -0.34, 0.062) },
     { count: 340, zone: 2, sample: limbP(-0.1, 0.46, -0.34, -0.1, 0.08, -0.3, 0.045) },
@@ -194,6 +194,7 @@ class ParticleFigure {
       uConfidence: { value: 0.5 },
       uMorph: { value: 0 },
       uLean: { value: 0 },
+      uHands: { value: 1 },
       uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
     };
     const mat = new THREE.ShaderMaterial({
@@ -212,6 +213,7 @@ class ParticleFigure {
         uniform float uConfidence;
         uniform float uMorph;
         uniform float uLean;
+        uniform float uHands;
         uniform float uPixelRatio;
         varying float vAlpha;
         varying float vMix;
@@ -240,6 +242,16 @@ class ParticleFigure {
           float lc = cos(uLean), ls = sin(uLean);
           vec3 leaned = vec3(hp.x, lc * hp.y + ls * hp.z, -ls * hp.y + lc * hp.z) + vec3(0.0, 0.52, 0.02);
           home = mix(home, leaned, leanMask);
+          // forearm articulation: uHands=1 hands forward on the keyboard,
+          // uHands=0 hands dropped back toward the lap. zone-3 particles
+          // rotate about their elbow pivot (mirrored left/right).
+          float armMask = step(2.5, aZone) * step(aZone, 3.5);
+          float drop = -(1.0 - uHands) * 1.35;
+          vec3 ep = vec3(sign(home.x) * 0.2, 0.74, -0.06);
+          vec3 ap = home - ep;
+          float ac = cos(drop), as_ = sin(drop);
+          vec3 armed = vec3(ap.x, ac * ap.y - as_ * ap.z, as_ * ap.y + ac * ap.z) + ep;
+          home = mix(home, armed, armMask);
           // morph transit swirl: mid-morph particles swing outward a little
           float transit = sin(uMorph * 3.14159) * 0.05;
           vec3 scattered = home + aScatter + drift;
@@ -462,7 +474,11 @@ function buildDeskStage(scene3) {
   // desk's rear-left corner (desk top y=0.74, rear edge z~0.7) and fires
   // back-and-up toward the occupant's left back — ~40cm free path, matching
   // the real measured geometry. lean articulation reads naturally along z.
-  const beam = new BeamRig(world, { origin: V3(-0.42, 0.78, 0.62), dir: V3(0.28, 0.34, 0.9), len: 3.4, halfAngle: 0.115 });
+  // desktop placement as physically installed: the board lies flat on the
+  // desk at the left of the keyboard, transducers facing up. The beam rises
+  // vertically with a slight tilt toward the occupant; typing hands cross it
+  // at ~20cm, the resting torso echoes at ~40cm.
+  const beam = new BeamRig(world, { origin: V3(-0.35, 0.77, 0.78), dir: V3(0.06, 1, 0.34), len: 2.6, halfAngle: 0.1 });
   const figure = new ParticleFigure(world, seatedPose());
   figure.points.position.set(0, 0, 1.16);
 
@@ -607,6 +623,7 @@ export class PresenceScene {
     this.confidenceSpring = new Spring(0.5, 3.0);
     this.tiltSpring = new Spring(0.0, 4.0);
     this.leanSpring = new Spring(0, 2.2);
+    this.handsSpring = new Spring(1, 2.8);
     this.morphSpring = new Spring(0.0, 2.2);
     this.figXSpring = new Spring(0, 1.8);
     this.figZSpring = new Spring(-2.2, 1.4);
@@ -672,7 +689,12 @@ export class PresenceScene {
       // postural mirror: sustained positive deviation from the personal
       // seated baseline flexes the spine forward. null/uncalibrated -> upright.
       const dev = d.postureDeviationCm;
-      this.leanSpring.target = dev === null || dev === undefined ? 0 : THREE.MathUtils.clamp(dev / 26, -0.18, 1) * 0.62;
+      this.leanSpring.target = dev === null || dev === undefined ? 0 : THREE.MathUtils.clamp(-dev / 26, -0.18, 1) * 0.62;
+      // typing-hands mirror: at/under the baseline the hands are on the
+      // keyboard; a positive deviation means hands lifted away. uncalibrated
+      // stays mid-pose.
+      const dh = new URLSearchParams(location.search).get("hands");
+      this.handsSpring.target = dh !== null ? Number(dh) : (dev === null || dev === undefined ? 0.65 : 1 - THREE.MathUtils.smoothstep(dev, 1.5, 10));
     }
     if (this.scenarioId === "night") {
       // torso morph: sit_up state raises the figure; backrest angle adds detail
@@ -717,6 +739,7 @@ export class PresenceScene {
     const conf = this.confidenceSpring.step(dt);
     const tilt = this.tiltSpring.step(dt);
     this.leanSpring.step(dt);
+    this.handsSpring.step(dt);
     const morph = this.morphSpring.step(dt);
     this.validFlash = Math.max(0, this.validFlash - dt * 1.8);
 
@@ -795,6 +818,7 @@ export class PresenceScene {
     figure.uniforms.uConfidence.value = conf;
     figure.uniforms.uMorph.value = morph;
       figure.uniforms.uLean.value = this.scenarioId === "desk" ? this.leanSpring.x : 0;
+      figure.uniforms.uHands.value = this.scenarioId === "desk" ? this.handsSpring.x : 1;
 
     // scenario-specific motion
     if (this.scenarioId === "room") {

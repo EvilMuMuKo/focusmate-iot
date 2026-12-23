@@ -447,7 +447,31 @@ class ScenarioEngine:
         close_candidate = False
         close_confirmed = False
         strain_candidate = False
-        if mount_mode == "rear":
+        if mount_mode == "desktop":
+            # Desktop upward-facing placement beside the keyboard: the echo
+            # is the hand/forearm while typing (short range) or the torso at
+            # rest (longer range). Hunching over the desk brings the chest or
+            # face into the beam — a sustained NEGATIVE deviation from the
+            # personal baseline. Positive deviations are benign (hands away)
+            # and never raise strain in this geometry.
+            if self.posture_deviation_cm is not None and self.seat_baseline_cm:
+                threshold = max(float(cfg["strain_min_deviation_cm"]), float(cfg["strain_relative_deviation"]) * self.seat_baseline_cm)
+                if self.strain_active:
+                    strain_candidate = self.posture_deviation_cm < -threshold * 0.6
+                else:
+                    strain_candidate = self.posture_deviation_cm < -threshold
+            if strain_candidate:
+                self.strain_seconds += dt
+                self.strain_release_timer = 0.0
+            else:
+                self.strain_seconds = max(0.0, self.strain_seconds - dt * 1.5)
+                self.strain_release_timer += dt
+            if not self.strain_active and self.strain_seconds >= float(cfg["strain_confirm_seconds"]):
+                self.strain_active = True
+            elif self.strain_active and not strain_candidate and self.strain_release_timer >= float(cfg["strain_release_seconds"]):
+                self.strain_active = False
+                self.strain_seconds = 0.0
+        elif mount_mode == "rear":
             # Rear-mount: strain is a sustained positive deviation from the
             # personal seated baseline (leaning forward, away from the chair
             # back). Momentary reaches do not count; hysteresis on release.
