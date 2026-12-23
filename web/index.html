@@ -3,169 +3,136 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>FocusMate · 桌面专注感知</title>
-  <link rel="stylesheet" href="/styles.css">
+  <title>FocusMate — 感知现场</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2305070d'/%3E%3Cpath d='M32 12 L52 52 L12 52 Z' fill='none' stroke='%2377dfc0' stroke-width='4'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "./vendor/three/three.module.js",
+      "three/addons/": "./vendor/three/addons/"
+    }
+  }
+  </script>
 </head>
 <body data-state="unknown">
-  <div class="ambient" aria-hidden="true"></div>
 
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark">FM</span>
-      <div class="brand-text">
-        <strong>FocusMate</strong>
-        <span>非视觉桌面 presence / posture copilot</span>
-      </div>
-    </div>
-    <div class="topbar-right">
-      <span id="pill-sensor" class="pill">传感器 · 未知</span>
-      <span id="pill-cloud" class="pill">云端 · 未知</span>
-      <a class="pill pill-link" href="/lab" target="_blank" rel="noopener">Scenario Lab</a>
-      <button id="debug-toggle" class="debug-toggle" type="button" title="后台调试">⚙<span>调试</span></button>
-    </div>
-  </header>
+  <canvas id="scene-canvas"></canvas>
+  <div class="vignette" aria-hidden="true"></div>
 
-  <main class="scroll-area">
+  <!-- overlay root: pointer-events none except interactive elements -->
+  <div class="overlay">
 
-    <!-- ============ 第一屏：实时状态与结论 ============ -->
-    <section class="hero" aria-labelledby="state-label">
-      <div class="hero-conclusion">
-        <p class="eyebrow">LIVE · DESK COPILOT</p>
-        <h1 id="state-label">连接中…</h1>
-        <p id="state-sub" class="state-sub">正在建立传感器链路</p>
-        <div class="confidence-row">
-          <div class="confidence-track"><div id="confidence-fill" class="confidence-fill"></div></div>
-          <span id="confidence-text" class="confidence-text">置信度 --</span>
-        </div>
-        <p id="ai-line" class="ai-line hidden"><span class="ai-line-tag">AI</span><span id="ai-line-text"></span></p>
-        <div class="hero-metrics">
-          <div class="hm"><dt>在座状态</dt><dd id="presence-value">--</dd></div>
-          <div class="hm"><dt>距离</dt><dd id="distance-value">--</dd></div>
-          <div class="hm"><dt>微活动</dt><dd id="micro-motion">--</dd></div>
-          <div class="hm"><dt>久坐计时</dt><dd id="sedentary-value">--</dd></div>
-        </div>
+    <header class="hud-top">
+      <div class="brand">
+        <span class="brand-mark">FM</span>
+        <span class="brand-text">FocusMate<b>非视觉桌面 presence copilot</b></span>
       </div>
-      <div class="scroll-hint" aria-hidden="true"></div>
-      <div class="hero-visual">
-        <canvas id="beam-canvas" width="640" height="420" aria-label="超声波束实时可视化"></canvas>
-        <div class="score-orbit">
-          <svg viewBox="0 0 120 120" class="score-ring">
-            <circle class="ring-bg" cx="60" cy="60" r="52"></circle>
-            <circle id="score-arc" class="ring-arc" cx="60" cy="60" r="52"></circle>
-          </svg>
-          <div class="score-center"><span id="score-value">--</span><small>FOCUS</small></div>
-        </div>
+      <div class="hud-right">
+        <span class="pill" id="pill-sensor"><i></i>传感器</span>
+        <span class="pill" id="pill-cloud"><i></i>云端</span>
+        <a class="pill pill-link" id="lab-link" href="/lab">Scenario Lab</a>
+        <button class="gear" id="debug-toggle" aria-label="后台调试">⚙</button>
       </div>
+    </header>
+
+    <section class="verdict" aria-live="polite">
+      <div class="verdict-kicker"><span class="live-dot" id="live-dot"></span><span id="verdict-mode">LIVE · DESK COPILOT</span></div>
+      <h1 class="verdict-state" id="state-label">连接中…</h1>
+      <p class="verdict-sub" id="state-sub">正在建立传感器链路。</p>
+      <div class="confidence-row">
+        <div class="confidence-track"><div class="confidence-fill" id="confidence-fill"></div></div>
+        <span class="confidence-text" id="confidence-text">置信度 --</span>
+      </div>
+      <div class="ai-line hidden" id="ai-line"><span class="ai-chip">AI</span><span id="ai-line-text"></span></div>
     </section>
 
-    <!-- ============ 三大应用场景 ============ -->
-    <section class="scenarios" aria-label="三大应用场景">
-      <article class="scenario-card scenario-live" id="card-desk">
-        <div class="sc-head"><h3>FocusMate Desk Copilot</h3><span class="live-badge"><i></i>LIVE</span></div>
-        <p class="sc-zh">桌面专注陪伴 · presence / 屏幕距离 / 久坐微休息</p>
-        <dl class="sc-stats">
-          <div><dt>状态</dt><dd id="sc-desk-state">--</dd></div>
-          <div><dt>波束距离</dt><dd id="sc-desk-dist">--</dd></div>
-          <div><dt>干预建议</dt><dd id="sc-desk-intervention">--</dd></div>
-        </dl>
-        <p class="sc-note">当前硬件实时绑定中</p>
-      </article>
-      <article class="scenario-card scenario-idle" id="card-night">
-        <div class="sc-head"><h3>NightGuard Bed+Backrest</h3><span class="idle-badge">未部署</span></div>
-        <p class="sc-zh">夜间在床/离床趋势 · restlessness · 坐起风险 · 靠背姿态</p>
-        <p class="sc-desc">需要将节点刚性附着于床架/靠背安装几何；当前桌面几何下语义不成立,不提供伪实时结论。</p>
-        <a class="sc-link" href="/lab#scenarios" target="_blank" rel="noopener">查看仿真推演 →</a>
-      </article>
-      <article class="scenario-card scenario-idle" id="card-room">
-        <div class="sc-head"><h3>RoomPulse Doorway Energy</h3><span class="idle-badge">未部署</span></div>
-        <p class="sc-zh">门口穿越方向推断 · 房间 occupancy · 照明/HVAC 节能</p>
-        <p class="sc-desc">需要门口顶装几何与穿越标定;计数漂移会被显式标记,不会静默钳制。</p>
-        <a class="sc-link" href="/lab#scenarios" target="_blank" rel="noopener">查看仿真推演 →</a>
-      </article>
-    </section>
+    <aside class="metrics-hud">
+      <div class="chip"><label>波束距离</label><strong id="distance-value">--</strong></div>
+      <div class="chip"><label>微动</label><strong id="micro-motion">--</strong></div>
+      <div class="chip"><label>久坐</label><strong id="sedentary-value">--</strong></div>
+      <div class="chip chip-score"><label>FOCUS</label><strong id="score-value">--</strong></div>
+    </aside>
 
-    <!-- ============ AI 分析带 ============ -->
-    <section class="ai-strip" id="ai-strip" aria-label="AI 分析层">
-      <div class="ai-strip-head">
-        <span class="eyebrow">AI COPILOT · DeepSeek</span>
-        <span id="ai-status-pill" class="pill pill-muted">未启用</span>
-      </div>
-      <div id="ai-empty" class="ai-empty">等待首次分析。状态切换、久坐/过近发作与周期复查会触发 DeepSeek 分析;决策经白名单校验后只执行 LED/通知类动作。</div>
-      <div id="ai-body" class="ai-body hidden">
-        <p id="ai-summary" class="ai-summary">--</p>
-        <div class="ai-meta">
-          <span>模式 <b id="ai-pattern">--</b></span>
-          <span>置信度 <b id="ai-confidence">--</b></span>
-          <span>触发 <b id="ai-trigger">--</b></span>
-          <span>耗时/成本 <b id="ai-cost">--</b></span>
-        </div>
-        <ul id="ai-recommendations" class="ai-reco"></ul>
-        <p id="ai-actions" class="ai-actions">--</p>
-      </div>
-      <div class="ai-foot">
-        <button id="ai-analyze-button" class="ghost-button" type="button">立即分析</button>
-        <span id="ai-budget" class="ai-budget">--</span>
-      </div>
-    </section>
-
-    <footer class="footnote">
-      <strong>语义边界:</strong>超声波测距测量波束内最近反射面,IMU 姿态是传感器板自身姿态而非人体关节;presence/久坐/过近为概率代理变量,低置信时系统如实标注不确定。
+    <footer class="hud-bottom" id="scenario-strip">
+      <button class="sc-tab active" data-sc="desk">Desk Copilot<span class="sc-live" id="sc-live-tag">LIVE</span></button>
+      <button class="sc-tab" data-sc="night">NightGuard</button>
+      <button class="sc-tab" data-sc="room">RoomPulse</button>
     </footer>
-  </main>
 
-  <!-- ============ 后台调试抽屉 ============ -->
-  <aside id="debug-drawer" class="debug-drawer" aria-label="后台调试">
+  </div>
+
+  <!-- debug drawer -->
+  <div class="drawer" id="debug-drawer">
     <div class="drawer-head">
-      <h3>后台调试</h3>
-      <button id="debug-close" class="debug-close" type="button" aria-label="关闭">×</button>
+      <h2>后台调试</h2>
+      <button class="drawer-close" id="debug-close" aria-label="关闭">×</button>
     </div>
     <div class="drawer-scroll">
-      <section class="drawer-block">
-        <p class="eyebrow">CONTROLS</p>
-        <div class="control-row">
-          <button id="calibrate-button" class="ghost-button" type="button">空场景校准</button>
-          <button id="beep-button" class="ghost-button" type="button">蜂鸣器反馈测试</button>
-          <button id="music-button" class="ghost-button" type="button">硬件警告音</button>
-          <button id="preview-button" class="ghost-button" type="button">试听音乐预览</button>
-        </div>
-        <p id="control-result" class="control-result"></p>
-      </section>
-      <section class="drawer-block">
-        <p class="eyebrow">TREND</p>
-        <canvas id="trend-canvas" width="560" height="220"></canvas>
-        <p class="legend"><i class="lg-d"></i>距离 cm <i class="lg-f"></i>Focus <i class="lg-s"></i>Scenario</p>
-      </section>
-      <section class="drawer-block">
-        <p class="eyebrow">METRICS</p>
-        <dl class="kv-grid">
-          <div><dt>温度</dt><dd id="temp-value">--</dd></div>
-          <div><dt>湿度</dt><dd id="hum-value">--</dd></div>
-          <div><dt>气压</dt><dd id="press-value">--</dd></div>
-          <div><dt>Roll</dt><dd id="roll-value">--</dd></div>
-          <div><dt>Pitch</dt><dd id="pitch-value">--</dd></div>
-          <div><dt>Yaw</dt><dd id="yaw-value">--</dd></div>
-        </dl>
-        <p id="tilt-note" class="warning-text hidden">传感器安装倾斜;IMU 不直接测量人体姿态</p>
-      </section>
-      <section class="drawer-block">
-        <p class="eyebrow">SYSTEM</p>
-        <dl class="system-list">
-          <div><dt>MCU UID</dt><dd id="uid-value">--</dd></div>
-          <div><dt>串口</dt><dd id="port-value">--</dd></div>
-          <div><dt>设备编号</dt><dd id="device-number">--</dd></div>
-          <div><dt>上报计数</dt><dd id="uptime-value">--</dd></div>
-          <div><dt>校准状态</dt><dd id="calibration-value">--</dd></div>
-          <div><dt>传感器错误</dt><dd id="error-value">--</dd></div>
-          <div><dt>最后采样</dt><dd id="sample-rate">--</dd></div>
-        </dl>
-      </section>
-      <section class="drawer-block">
-        <p class="eyebrow">EVENTS</p>
-        <ol id="event-list" class="event-list"></ol>
-      </section>
-    </div>
-  </aside>
+      <h3>控制</h3>
+      <div class="control-grid">
+        <button id="calibrate-button" class="ctl">空场景校准</button>
+        <button id="beep-button" class="ctl">蜂鸣器反馈测试</button>
+        <button id="music-button" class="ctl warn">硬件警告音</button>
+        <button id="preview-button" class="ctl">试听音乐预览</button>
+      </div>
+      <div class="control-result" id="control-result"></div>
 
-  <script src="/app.js" defer></script>
+      <h3>趋势</h3>
+      <canvas id="trend-canvas" width="560" height="180"></canvas>
+      <div class="legend"><span class="lg lg-dist">距离 cm</span><span class="lg lg-focus">Focus</span><span class="lg lg-sc">Scenario</span></div>
+
+      <h3>遥测</h3>
+      <div class="metric-grid">
+        <div class="m"><label>温度</label><span id="temp-value">--</span></div>
+        <div class="m"><label>湿度</label><span id="hum-value">--</span></div>
+        <div class="m"><label>气压</label><span id="press-value">--</span></div>
+        <div class="m"><label>Roll</label><span id="roll-value">--</span></div>
+        <div class="m"><label>Pitch</label><span id="pitch-value">--</span></div>
+        <div class="m"><label>Yaw</label><span id="yaw-value">--</span></div>
+      </div>
+      <div class="tilt-note hidden" id="tilt-note">传感器安装倾斜；IMU 不直接测量人体姿态</div>
+
+      <h3>AI COPILOT · DeepSeek</h3>
+      <div class="ai-panel">
+        <div class="ai-head"><span class="pill" id="ai-status-pill">--</span><span class="ai-budget" id="ai-budget"></span></div>
+        <div class="ai-empty" id="ai-empty">尚未产生分析。状态切换或手动触发后，DeepSeek 的语义判断显示在这里。</div>
+        <div class="ai-body hidden" id="ai-body">
+          <p class="ai-summary" id="ai-summary"></p>
+          <div class="ai-meta">
+            <span>模式 <b id="ai-pattern">--</b></span>
+            <span>置信度 <b id="ai-confidence">--</b></span>
+            <span>触发 <b id="ai-trigger">--</b></span>
+            <span>耗时/成本 <b id="ai-cost">--</b></span>
+          </div>
+          <ul class="ai-reco" id="ai-recommendations"></ul>
+          <div class="ai-actions" id="ai-actions"></div>
+        </div>
+        <button class="ctl" id="ai-analyze-button">立即分析</button>
+      </div>
+
+      <h3>系统</h3>
+      <div class="sys-list">
+        <div><label>MCU UID</label><span id="uid-value">--</span></div>
+        <div><label>串口</label><span id="port-value">--</span></div>
+        <div><label>设备编号</label><span id="device-number">--</span></div>
+        <div><label>上报计时</label><span id="uptime-value">--</span></div>
+        <div><label>校准状态</label><span id="calibration-value">--</span></div>
+        <div><label>传感器错误</label><span id="error-value">--</span></div>
+        <div><label>最后采样</label><span id="sample-rate">--</span></div>
+      </div>
+
+      <h3>事件</h3>
+      <ul class="event-list" id="event-list"></ul>
+
+      <p class="semantic-note">语义边界：超声波测距测量波束内最近反射面；IMU 姿态是传感器板自身姿态而非人体关节；presence/久坐/过近为概率代理变量，低置信时系统如实标注不确定。</p>
+    </div>
+  </div>
+
+  <div class="webgl-fallback hidden" id="webgl-fallback">
+    <p>此设备/浏览器不支持 WebGL，无法渲染感知现场。请使用现代桌面浏览器打开。</p>
+  </div>
+
+  <script type="module" src="app.js"></script>
 </body>
 </html>
