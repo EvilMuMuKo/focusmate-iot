@@ -30,7 +30,7 @@ function timeLabel(ts) {
 
 const presenceLabels = {
   present: "在座", away: "离开", active_focus: "活跃专注",
-  too_close: "距离过近", sedentary: "久坐", uncertain: "不确定",
+  too_close: "距离过近", posture_strain: "坐姿前倾", sedentary: "久坐", uncertain: "不确定",
   mount_check: "安装自检", restlessness: "夜间躁动", situp: "坐起风险",
   crossing: "穿越事件", occupancy_on: "房间占用", occupancy_off: "房间空闲",
   unknown: "连接中…",
@@ -38,6 +38,7 @@ const presenceLabels = {
 const interventionLabels = {
   none: "无需干预，继续观察。",
   posture_prompt: "建议调整屏幕距离或坐姿。",
+  posture_reset_nudge: "建议靠回椅背，重置坐姿",
   gentle_distance_nudge: "距离过近已持续确认，建议柔和后移。",
   micro_break_prompt: "久坐已达干预阈值，建议进行一次短暂微休息。",
   mount_self_check: "传感器安装姿态异常，请检查固定和遮挡。",
@@ -61,7 +62,7 @@ function setPill(el, on, text) {
 /* ---------------- scene bootstrap ---------------- */
 let scene = null;
 try {
-  scene = new PresenceScene($("scene-canvas"));
+  scene = new PresenceScene($("scene-canvas")); window.__fmScene = scene;
 } catch (err) {
   console.error("webgl init failed", err);
   $("webgl-fallback").classList.remove("hidden");
@@ -185,13 +186,14 @@ function presenceCoherence(snap) {
   }
   const state = sc.state || "unknown";
   if (sc.bed_occupancy_confirmed) return 0.85 + 0.15 * (sc.confidence || 0.7);
-  const high = { present: 1, active_focus: 1, too_close: 1, sedentary: 1, sit_up: 1, occupied: 0.95, crossing: 1, occupied_quiet: 1, occupied_moving: 1, occupied_transition: 0.9 };
+  const high = { present: 1, active_focus: 1, too_close: 1, posture_strain: 1, sedentary: 1, sit_up: 1, occupied: 0.95, crossing: 1, occupied_quiet: 1, occupied_moving: 1, occupied_transition: 0.9 };
   if (high[state]) return (0.6 + 0.4 * (sc.confidence || 0.7)) * high[state];
   if (state === "uncertain") return 0.28;
   return 0.04;
 }
 
 let prevInnovation = 0;
+const debugLean = (() => { const v = new URLSearchParams(location.search).get("lean"); return v === null ? null : Number(v) * 26; })();
 function driveScene(snap) {
   if (!scene) return;
   const sc = snap.scenario || {};
@@ -213,6 +215,7 @@ function driveScene(snap) {
     mountDeltaDeg: sc.mount_delta_deg !== undefined ? Number(sc.mount_delta_deg) : null,
     innovationSpike: spike,
     backrestAngle: sc.backrest_angle_deg,
+    postureDeviationCm: debugLean !== null ? debugLean : sc.posture_deviation_cm,
     enterCount: sc.enter_count,
     exitCount: sc.exit_count,
   });

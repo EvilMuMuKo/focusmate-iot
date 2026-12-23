@@ -344,6 +344,65 @@ class ScenarioEngineTests(unittest.TestCase):
         out = engine.update({"sample_ts": 12.0, "distance": 210.0, "roll": 18.0, "pitch": -2.0})
         self.assertEqual(out["state"], "mount_check")
 
+    # ---------------------------------------------------------- rear-mount desk
+    def _drive_rear_desk(self, distances, dt=0.5):
+        engine = ScenarioEngine("desk_copilot", overrides={"mount_mode": "rear"})
+        ts = 1000.0
+        outs = []
+        for d in distances:
+            out = engine.update({"sample_ts": ts, "distance": d, "roll": 0.0, "pitch": 1.0, "yaw": 90.0})
+            outs.append(out)
+            ts += dt
+        return outs
+
+    def test_rear_mount_close_range_sitting_is_not_flagged_too_close(self):
+        # Rear-mounted sensor: the occupant's back is permanently at 18-30cm.
+        # This must not raise any close-range or strain episode.
+        outs = self._drive_rear_desk([22.0 + (i % 3) for i in range(240)])
+        states = set(o["state"] for o in outs[40:])
+        self.assertNotIn("too_close", states)
+        self.assertNotIn("posture_strain", states)
+        self.assertIn("sedentary", states, "constant still sitting should accumulate sedentary time at close range")
+        last = outs[-1]
+        self.assertIsNotNone(last["seat_baseline_cm"])
+        self.assertAlmostEqual(last["seat_baseline_cm"], 23.0, delta=2.5)
+
+    def test_rear_mount_sustained_forward_lean_raises_posture_strain(self):
+        rows = [23.0] * 120  # learn baseline while seated upright
+        rows += [23.0 + 16.0] * 40  # lean forward 16cm sustained
+        outs = self._drive_rear_desk(rows)
+        states = [o["state"] for o in outs]
+        self.assertIn("posture_strain", states)
+        strain_outs = [o for o in outs if o["state"] == "posture_strain"]
+        self.assertGreaterEqual(strain_outs[0]["posture_deviation_cm"], 10.0)
+
+    def test_rear_mount_brief_reach_does_not_raise_strain(self):
+        rows = [23.0] * 120
+        rows += [41.0] * 6  # 3 seconds reach for water, below confirm threshold
+        rows += [23.0] * 60
+        outs = self._drive_rear_desk(rows)
+        self.assertNotIn("posture_strain", [o["state"] for o in outs])
+
+    def test_rear_mount_away_resets_baseline_and_strain_recovers(self):
+        rows = [23.0] * 120
+        rows += [23.0 + 18.0] * 40  # strain episode
+        rows += [23.0] * 30  # sit back: strain should release
+        outs = self._drive_rear_desk(rows)
+        tail = [o["state"] for o in outs[-20:]]
+        self.assertNotIn("posture_strain", tail)
+
+    def test_front_mount_absolute_close_threshold_preserved(self):
+        # Legacy front-mount semantics unchanged: no baseline logic interferes.
+        engine = ScenarioEngine("desk_copilot")
+        ts = 1000.0
+        states = []
+        for i in range(160):
+            d = 60.0 if i < 80 else 30.0
+            out = engine.update({"sample_ts": ts, "distance": d, "roll": 0.0, "pitch": 1.0, "yaw": 90.0})
+            states.append(out["state"])
+            ts += 0.5
+        self.assertIn("too_close", states[80:])
+
     def test_desk_low_valid_echo_ratio_abstains_instead_of_occupancy_claim(self):
         engine = ScenarioEngine("desk_copilot")
         out = None

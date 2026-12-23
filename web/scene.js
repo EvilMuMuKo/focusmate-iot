@@ -193,6 +193,7 @@ class ParticleFigure {
       uColor: { value: new THREE.Color("#77dfc0") },
       uConfidence: { value: 0.5 },
       uMorph: { value: 0 },
+      uLean: { value: 0 },
       uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
     };
     const mat = new THREE.ShaderMaterial({
@@ -210,6 +211,7 @@ class ParticleFigure {
         uniform float uMicro;
         uniform float uConfidence;
         uniform float uMorph;
+        uniform float uLean;
         uniform float uPixelRatio;
         varying float vAlpha;
         varying float vMix;
@@ -230,6 +232,14 @@ class ParticleFigure {
           float coh = uCoherence;
           // pose morph: home position interpolates lying<->situp etc.
           vec3 home = mix(position, aPositionB, uMorph);
+          // postural lean articulation: upper body rotates about the hip pivot.
+          // positive uLean flexes the spine forward (toward -z in pose space).
+          // masked to particles above the hip line so legs stay anchored.
+          float leanMask = smoothstep(0.5, 0.58, home.y);
+          vec3 hp = home - vec3(0.0, 0.52, 0.02);
+          float lc = cos(uLean), ls = sin(uLean);
+          vec3 leaned = vec3(hp.x, lc * hp.y + ls * hp.z, -ls * hp.y + lc * hp.z) + vec3(0.0, 0.52, 0.02);
+          home = mix(home, leaned, leanMask);
           // morph transit swirl: mid-morph particles swing outward a little
           float transit = sin(uMorph * 3.14159) * 0.05;
           vec3 scattered = home + aScatter + drift;
@@ -326,7 +336,10 @@ class BeamRig {
           float wave = 0.5 + 0.5 * sin(vZ * 14.0 - uTime * 6.5);
           wave = pow(wave, 4.0) * 0.1;
           float refl = exp(-pow((vZ - uReflectZ) * 3.2, 2.0)) * 0.35;
-          float a = (limb * (axial * 0.7 + refl) + wave * axial) * uIntensity;
+          // the wave does not continue past the surface that produced the
+          // echo: energy beyond the reflection depth is absorbed/scattered.
+          float beyond = 1.0 - smoothstep(uReflectZ + 0.02, uReflectZ + 0.42, vZ);
+          float a = (limb * (axial * 0.7 + refl) + wave * axial) * uIntensity * beyond;
           gl_FragColor = vec4(uColor, a * 0.62);
         }`,
     });
@@ -445,14 +458,17 @@ function buildDeskStage(scene3) {
   g.add(back);
   world.add(g);
 
-  const beam = new BeamRig(world, { origin: V3(0, 1.06, 0), dir: V3(0, -0.06, 1), len: 3.6, halfAngle: 0.125 });
+  // rear-mount deployment: node sits behind-left of the chair back, firing
+  // forward across the occupant's back toward the desk — matching the real
+  // installation. lean articulation therefore reads naturally along -z.
+  const beam = new BeamRig(world, { origin: V3(-0.34, 1.08, 1.62), dir: V3(0.16, -0.1, -1), len: 3.4, halfAngle: 0.115 });
   const figure = new ParticleFigure(world, seatedPose());
   figure.points.position.set(0, 0, 1.16);
 
   return {
     world, beam, figure,
-    camBase: V3(-0.72, 1.82, 3.45),
-    camTarget: V3(-0.78, 0.52, 0.02),
+    camBase: V3(0.62, 1.62, 3.1),
+    camTarget: V3(-0.72, 0.78, 0),
     update() {},
   };
 }
@@ -589,6 +605,7 @@ export class PresenceScene {
     this.coherenceSpring = new Spring(0.0, 1.6);
     this.confidenceSpring = new Spring(0.5, 3.0);
     this.tiltSpring = new Spring(0.0, 4.0);
+    this.leanSpring = new Spring(0, 2.2);
     this.morphSpring = new Spring(0.0, 2.2);
     this.figXSpring = new Spring(0, 1.8);
     this.figZSpring = new Spring(-2.2, 1.4);
@@ -642,6 +659,7 @@ export class PresenceScene {
   update_data(d) {
     this.data = d;
     if (d.distanceM !== null && d.distanceM !== undefined) this.distanceSpring.target = THREE.MathUtils.clamp(d.distanceM, 0.15, 3.6);
+    else if (this.stage) this.distanceSpring.target = this.stage.beam.len * 0.98;
     if (d.microStd !== null && d.microStd !== undefined) this.microSpring.target = THREE.MathUtils.clamp(d.microStd / 1.6, 0, 1);
     if (d.coherence !== undefined) this.coherenceSpring.target = d.coherence;
     if (d.confidence !== undefined) this.confidenceSpring.target = d.confidence;
@@ -649,6 +667,12 @@ export class PresenceScene {
     if (d.mountDeltaDeg !== null && d.mountDeltaDeg !== undefined) this.tiltSpring.target = THREE.MathUtils.clamp(d.mountDeltaDeg / 45, -1, 1);
     if (d.innovationSpike) this.triggerShock();
 
+    if (this.scenarioId === "desk") {
+      // postural mirror: sustained positive deviation from the personal
+      // seated baseline flexes the spine forward. null/uncalibrated -> upright.
+      const dev = d.postureDeviationCm;
+      this.leanSpring.target = dev === null || dev === undefined ? 0 : THREE.MathUtils.clamp(dev / 26, -0.18, 1) * 0.62;
+    }
     if (this.scenarioId === "night") {
       // torso morph: sit_up state raises the figure; backrest angle adds detail
       const situp = d.state === "sit_up" ? 1 : 0;
@@ -691,6 +715,7 @@ export class PresenceScene {
     const coh = this.coherenceSpring.step(dt);
     const conf = this.confidenceSpring.step(dt);
     const tilt = this.tiltSpring.step(dt);
+    this.leanSpring.step(dt);
     const morph = this.morphSpring.step(dt);
     this.validFlash = Math.max(0, this.validFlash - dt * 1.8);
 
@@ -751,9 +776,9 @@ export class PresenceScene {
     beam.discUniforms.uTime.value = t;
     beam.discUniforms.uColor.value.copy(this.accent);
     beam.discUniforms.uRipple.value = rp;
-    beam.discUniforms.uIntensity.value = 0.34 + conf * 0.34;
+    beam.discUniforms.uIntensity.value = 0.02 + conf * 0.03 + rp * 0.55;
     beam.disc.position.copy(beam.origin).addScaledVector(beam.dir, distM);
-    const discR = Math.max(0.24, Math.tan(beam.halfAngle) * distM * 0.92);
+    const discR = Math.max(0.1, Math.tan(beam.halfAngle) * distM * 0.92);
     beam.disc.scale.setScalar(discR * 2);
     beam.disc.lookAt(beam.origin);
 
@@ -767,6 +792,7 @@ export class PresenceScene {
     figure.uniforms.uColor.value.copy(this.accent);
     figure.uniforms.uConfidence.value = conf;
     figure.uniforms.uMorph.value = morph;
+      figure.uniforms.uLean.value = this.scenarioId === "desk" ? this.leanSpring.x : 0;
 
     // scenario-specific motion
     if (this.scenarioId === "room") {

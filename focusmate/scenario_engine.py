@@ -30,6 +30,18 @@ SCENARIO_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "sedentary_range_cm": 2.0,
         "active_rms_cm": 0.65,
         "mount_warn_deg": 10.0,
+        # Mount-geometry awareness. "front": sensor faces the occupant, small
+        # absolute range means leaning into the desk. "rear": sensor sits behind
+        # the chair back, so the seated range is short by construction and
+        # postural strain appears as a sustained positive deviation from the
+        # adaptively learned seated baseline, not as an absolute threshold.
+        "mount_mode": "front",
+        "seat_baseline_time_constant_seconds": 75.0,
+        "seat_baseline_max_jump_cm": 25.0,
+        "strain_min_deviation_cm": 11.0,
+        "strain_relative_deviation": 0.32,
+        "strain_confirm_seconds": 6.0,
+        "strain_release_seconds": 2.0,
     },
     "nightguard_backrest": {
         "empty_distance_cm": 165.0,
@@ -210,6 +222,11 @@ class ScenarioEngine:
         self.close_seconds = 0.0
         self.close_active = False
         self.sedentary_seconds = 0.0
+        self.seat_baseline_cm: Optional[float] = None
+        self.posture_deviation_cm: Optional[float] = None
+        self.strain_seconds = 0.0
+        self.strain_release_timer = 0.0
+        self.strain_active = False
 
         # NightGuard state
         self.last_occupied_ts: Optional[float] = None
@@ -400,24 +417,80 @@ class ScenarioEngine:
         if self.away_candidate_seconds >= float(cfg["away_confirm_seconds"]):
             self.presence_confirmed = False
 
-        close_candidate = False
-        if distance is not None:
-            threshold = float(cfg["too_close_cm"]) + (float(cfg["close_hysteresis_cm"]) if self.close_active else 0.0)
-            close_candidate = float(distance) <= threshold
-        if close_candidate:
-            self.close_seconds += dt
+        mount_mode = str(cfg.get("mount_mode") or "front")
+
+        # Adaptive seated baseline: while occupancy is confirmed, fold stable
+        # in-range readings into a slow robust estimate of the person's neutral
+        # seated distance. Readings jumping further than the max jump are
+        # treated as occluders/passers-by and do not drag the baseline.
+        baseline_tau = max(20.0, float(cfg["seat_baseline_time_constant_seconds"]))
+        neutral_band = float(cfg["strain_min_deviation_cm"]) * 0.5
+        if self.presence_confirmed and distance is not None:
+            if self.seat_baseline_cm is None:
+                self.seat_baseline_cm = float(distance)
+            elif abs(float(distance) - self.seat_baseline_cm) <= min(float(cfg["seat_baseline_max_jump_cm"]), neutral_band) and not self.strain_active:
+                # The baseline tracks only the neutral seated posture. Leaning
+                # episodes must not contaminate the reference they are measured
+                # against, or strain detection would erode itself.
+                alpha = _clamp(dt / baseline_tau, 0.002, 0.2)
+                self.seat_baseline_cm += alpha * (float(distance) - self.seat_baseline_cm)
+        if not self.presence_confirmed:
+            # Baseline belongs to a seated episode; long absence resets it so a
+            # different sitter or chair position re-learns quickly.
+            if self.away_candidate_seconds >= float(cfg["away_confirm_seconds"]):
+                self.seat_baseline_cm = None
+        if distance is not None and self.seat_baseline_cm is not None:
+            self.posture_deviation_cm = float(distance) - self.seat_baseline_cm
         else:
-            self.close_seconds = 0.0
-        close_confirmed = self.close_seconds >= float(cfg["close_confirm_seconds"]) or (self.close_active and close_candidate)
-        self.close_active = close_confirmed
+            self.posture_deviation_cm = None
+
+        close_candidate = False
+        close_confirmed = False
+        strain_candidate = False
+        if mount_mode == "rear":
+            # Rear-mount: strain is a sustained positive deviation from the
+            # personal seated baseline (leaning forward, away from the chair
+            # back). Momentary reaches do not count; hysteresis on release.
+            if self.posture_deviation_cm is not None and self.seat_baseline_cm:
+                threshold = max(float(cfg["strain_min_deviation_cm"]), float(cfg["strain_relative_deviation"]) * self.seat_baseline_cm)
+                if self.strain_active:
+                    strain_candidate = self.posture_deviation_cm > threshold * 0.6
+                else:
+                    strain_candidate = self.posture_deviation_cm > threshold
+            if strain_candidate:
+                self.strain_seconds += dt
+                self.strain_release_timer = 0.0
+            else:
+                self.strain_seconds = max(0.0, self.strain_seconds - dt * 1.5)
+                self.strain_release_timer += dt
+            if not self.strain_active and self.strain_seconds >= float(cfg["strain_confirm_seconds"]):
+                self.strain_active = True
+            elif self.strain_active and not strain_candidate and self.strain_release_timer >= float(cfg["strain_release_seconds"]):
+                self.strain_active = False
+                self.strain_seconds = 0.0
+        else:
+            if distance is not None:
+                threshold = float(cfg["too_close_cm"]) + (float(cfg["close_hysteresis_cm"]) if self.close_active else 0.0)
+                close_candidate = float(distance) <= threshold
+            if close_candidate:
+                self.close_seconds += dt
+            else:
+                self.close_seconds = 0.0
+            close_confirmed = self.close_seconds >= float(cfg["close_confirm_seconds"]) or (self.close_active and close_candidate)
+            self.close_active = close_confirmed
 
         f15 = base["features_15s"]
         f10 = base["features_10s"]
         occupied = self.presence_confirmed
+        # Sedentary accumulation depends only on occupancy and movement
+        # variability. Posture episodes (close or strain) must not gate it:
+        # a person can be simultaneously sedentary and badly positioned, and
+        # rear-mounted deployments are permanently inside the legacy close
+        # threshold, which previously froze the timer at zero forever.
         low_motion = f15["valid_ratio"] > 0.45 and f15["range"] <= float(cfg["sedentary_range_cm"])
-        if occupied and not close_confirmed and low_motion:
+        if occupied and low_motion:
             self.sedentary_seconds += dt
-        elif not occupied or f15["range"] > float(cfg["sedentary_range_cm"]) * 1.8 or close_confirmed:
+        elif not occupied or f15["range"] > float(cfg["sedentary_range_cm"]) * 1.8:
             self.sedentary_seconds = max(0.0, self.sedentary_seconds - dt * 2.0)
 
         active_motion = f10["rms_delta"] >= float(cfg["active_rms_cm"]) or f10["range"] >= 4.0
@@ -441,6 +514,9 @@ class ScenarioEngine:
         elif close_confirmed:
             next_state = "too_close"
             reason = "confirmed close-range episode with hysteresis"
+        elif self.strain_active:
+            next_state = "posture_strain"
+            reason = "sustained forward deviation from personal seated baseline"
         elif self.sedentary_seconds >= float(cfg["sedentary_seconds"]):
             next_state = "sedentary"
             reason = "low movement variability sustained beyond duration threshold"
@@ -456,7 +532,7 @@ class ScenarioEngine:
         event = self._set_state(ts, next_state, reason)
 
         confidence = _clamp(abs(self.presence_belief - 0.5) * 1.8 + 0.1, 0.15, 0.97)
-        if next_state in {"too_close", "sedentary", "mount_check"}:
+        if next_state in {"too_close", "posture_strain", "sedentary", "mount_check"}:
             confidence = _clamp(confidence + 0.12, 0.0, 0.98)
         if base["valid_ratio_10s"] < 0.45:
             confidence *= 0.55
@@ -467,6 +543,9 @@ class ScenarioEngine:
             focus_score = 35.0
         elif next_state == "too_close":
             focus_score = 58.0
+        elif next_state == "posture_strain":
+            excess = min(1.0, self.strain_seconds / 30.0)
+            focus_score = 66.0 - 10.0 * excess
         elif next_state == "sedentary":
             excess = min(1.0, max(0.0, (self.sedentary_seconds - float(cfg["sedentary_seconds"])) / max(1.0, float(cfg["sedentary_seconds"]))))
             focus_score = 72.0 - 24.0 * excess
@@ -481,6 +560,8 @@ class ScenarioEngine:
         intervention = "none"
         if next_state == "too_close":
             intervention = "gentle_distance_nudge"
+        elif next_state == "posture_strain":
+            intervention = "posture_reset_nudge"
         elif next_state == "sedentary":
             intervention = "micro_break_prompt"
         elif next_state == "mount_check":
@@ -490,7 +571,7 @@ class ScenarioEngine:
             "state": next_state,
             "state_label": {
                 "away": "离开", "present": "在座", "active_focus": "活跃专注", "too_close": "距离过近",
-                "sedentary": "久坐", "mount_check": "安装自检", "uncertain": "不确定", "initializing": "初始化",
+                "posture_strain": "坐姿前倾", "sedentary": "久坐", "mount_check": "安装自检", "uncertain": "不确定", "initializing": "初始化",
             }.get(next_state, next_state),
             "confidence": round(confidence, 3),
             "score": round(focus_score, 1),
@@ -500,6 +581,11 @@ class ScenarioEngine:
             "presence_candidate_seconds": round(self.presence_candidate_seconds, 2),
             "away_candidate_seconds": round(self.away_candidate_seconds, 2),
             "close_seconds": round(self.close_seconds, 2),
+            "mount_mode": mount_mode,
+            "seat_baseline_cm": round(self.seat_baseline_cm, 2) if self.seat_baseline_cm is not None else None,
+            "posture_deviation_cm": round(self.posture_deviation_cm, 2) if self.posture_deviation_cm is not None else None,
+            "strain_seconds": round(self.strain_seconds, 2),
+            "strain_active": bool(self.strain_active),
             "sedentary_seconds": round(self.sedentary_seconds, 1),
             "risk_score": round(100.0 - focus_score, 1),
             "intervention": intervention,
