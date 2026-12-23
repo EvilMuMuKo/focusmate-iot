@@ -184,9 +184,9 @@ function presenceCoherence(snap) {
     return Math.max(0.03, Math.min(1, Number(sc.presence_belief)));
   }
   const state = sc.state || "unknown";
-  if (state === "present" || state === "active_focus" || state === "too_close" || state === "sedentary") {
-    return 0.65 + 0.35 * (sc.confidence || 0.7);
-  }
+  if (sc.bed_occupancy_confirmed) return 0.85 + 0.15 * (sc.confidence || 0.7);
+  const high = { present: 1, active_focus: 1, too_close: 1, sedentary: 1, sit_up: 1, occupied: 0.95, crossing: 1, occupied_quiet: 1, occupied_moving: 1, occupied_transition: 0.9 };
+  if (high[state]) return (0.6 + 0.4 * (sc.confidence || 0.7)) * high[state];
   if (state === "uncertain") return 0.28;
   return 0.04;
 }
@@ -197,7 +197,10 @@ function driveScene(snap) {
   const sc = snap.scenario || {};
   const an = snap.analysis || {};
   const distCm = an.filtered_distance ?? sc.distance ?? snap.raw?.distance;
-  const microStd = (sc.features_5s && sc.features_5s.std) ?? sc.f5_trimmed_rms_delta ?? null;
+  let microStd = (sc.features_5s && sc.features_5s.std) ?? sc.f5_trimmed_rms_delta ?? null;
+  if (sc.f10_movement_power !== undefined && sc.f10_movement_power !== null) {
+    microStd = Math.max(microStd || 0, Math.sqrt(Math.max(0, sc.f10_movement_power)) * 0.6);
+  }
   const innovation = Math.abs(sc.innovation || 0);
   const spike = innovation > 12 && innovation > prevInnovation * 1.8 && sc.valid !== false;
   prevInnovation = innovation;
@@ -209,14 +212,19 @@ function driveScene(snap) {
     state: sc.state || "unknown",
     mountDeltaDeg: sc.mount_delta_deg !== undefined ? Number(sc.mount_delta_deg) : null,
     innovationSpike: spike,
+    backrestAngle: sc.backrest_angle_deg,
+    enterCount: sc.enter_count,
+    exitCount: sc.exit_count,
   });
 }
 
 /* ---------------- HUD rendering ---------------- */
 function renderConnections(snapshot) {
+  $("demo-ribbon").classList.toggle("hidden", !snapshot.demo);
   if (snapshot.demo) {
     setPill($("pill-sensor"), false, "仿真数据");
     setPill($("pill-cloud"), false, "云端");
+    $("sample-clock").textContent = "回放时间轴";
     return;
   }
   const c = snapshot.connections || {};
@@ -236,12 +244,26 @@ function renderVerdict(snapshot) {
   $("confidence-text").textContent = conf === null ? "置信度 --" : `置信度 ${Math.round(conf * 100)}%`;
 }
 
+let lastSampleTs = 0;
 function renderMetrics(snapshot) {
   const sc = snapshot.scenario || {};
   const an = snapshot.analysis || {};
+  const st = Number(snapshot.raw?.sample_ts || 0);
+  if (st && st !== lastSampleTs) {
+    lastSampleTs = st;
+    const tick = $("sample-tick");
+    if (tick) { tick.classList.add("flash"); window.setTimeout(() => tick.classList.remove("flash"), 160); }
+  }
+  if (!snapshot.demo && st) {
+    const age = Math.max(0, Date.now() / 1000 - st);
+    $("sample-clock").textContent = `采样 ${timeLabel(st)} · ${age < 2 ? "实时" : age.toFixed(0) + "s前"}`;
+  }
   const dist = an.filtered_distance ?? sc.distance;
-  $("distance-value").innerHTML = dist == null ? "--" : `${Number(dist).toFixed(0)}<small>cm</small>`;
-  const microStd = (sc.features_5s && sc.features_5s.std) ?? sc.f5_trimmed_rms_delta ?? null;
+  $("distance-value").innerHTML = dist == null ? "--" : `${Number(dist).toFixed(1)}<small>cm</small>`;
+  let microStd = (sc.features_5s && sc.features_5s.std) ?? sc.f5_trimmed_rms_delta ?? null;
+  if (sc.f10_movement_power !== undefined && sc.f10_movement_power !== null) {
+    microStd = Math.max(microStd || 0, Math.sqrt(Math.max(0, sc.f10_movement_power)) * 0.6);
+  }
   $("micro-motion").innerHTML = microStd == null ? "--" : `${Number(microStd).toFixed(2)}<small>cm/5s</small>`;
   const sedentary = Number(sc.sedentary_seconds || 0);
   $("sedentary-value").innerHTML = sedentary > 1
@@ -497,6 +519,7 @@ function bindControls() {
         try { await loadDemoData(); } catch (e) { console.error(e); }
       }
       demoClock.t = SCENARIO_OFFSETS[currentTab] || 0;
+      if (scene) scene.setScenario(SCENARIO_IDS[currentTab]);
       applyModeLabels();
     });
   });

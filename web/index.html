@@ -19,6 +19,7 @@
 
   <canvas id="scene-canvas"></canvas>
   <div class="vignette" aria-hidden="true"></div>
+  <div class="demo-ribbon hidden" id="demo-ribbon">仿真回放 · 非实时数据<span>实时演示请运行本地 bridge</span></div>
 
   <!-- overlay root: pointer-events none except interactive elements -->
   <div class="overlay">
@@ -48,7 +49,7 @@
     </section>
 
     <aside class="metrics-hud">
-      <div class="chip"><label>波束距离</label><strong id="distance-value">--</strong></div>
+      <div class="chip"><label>波束距离<em class="tick" id="sample-tick"></em></label><strong id="distance-value">--</strong><i class="chip-clock" id="sample-clock"></i></div>
       <div class="chip"><label>微动</label><strong id="micro-motion">--</strong></div>
       <div class="chip"><label>久坐</label><strong id="sedentary-value">--</strong></div>
       <div class="chip chip-score"><label>FOCUS</label><strong id="score-value">--</strong></div>
