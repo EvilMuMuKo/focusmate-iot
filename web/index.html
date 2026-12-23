@@ -1,120 +1,154 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>FocusMate · 桌面专注感知</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
-<body>
-  <div class="ambient ambient-a"></div>
-  <div class="ambient ambient-b"></div>
+<body data-state="unknown">
+  <div class="ambient" aria-hidden="true"></div>
 
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark">FM</div>
-        <div>
-          <h1>FocusMate</h1>
-          <p>非视觉桌面 presence / posture copilot</p>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">FM</span>
+      <div class="brand-text">
+        <strong>FocusMate</strong>
+        <span>非视觉桌面 presence / posture copilot</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="pill-sensor" class="pill">传感器 · 未知</span>
+      <span id="pill-cloud" class="pill">云端 · 未知</span>
+      <a class="pill pill-link" href="/lab" target="_blank" rel="noopener">Scenario Lab</a>
+      <button id="debug-toggle" class="debug-toggle" type="button" title="后台调试">⚙<span>调试</span></button>
+    </div>
+  </header>
+
+  <main class="scroll-area">
+
+    <!-- ============ 第一屏：实时状态与结论 ============ -->
+    <section class="hero" aria-labelledby="state-label">
+      <div class="hero-conclusion">
+        <p class="eyebrow">LIVE · DESK COPILOT</p>
+        <h1 id="state-label">连接中…</h1>
+        <p id="state-sub" class="state-sub">正在建立传感器链路</p>
+        <div class="confidence-row">
+          <div class="confidence-track"><div id="confidence-fill" class="confidence-fill"></div></div>
+          <span id="confidence-text" class="confidence-text">置信度 --</span>
+        </div>
+        <p id="ai-line" class="ai-line hidden"><span class="ai-line-tag">AI</span><span id="ai-line-text"></span></p>
+        <div class="hero-metrics">
+          <div class="hm"><dt>在座状态</dt><dd id="presence-value">--</dd></div>
+          <div class="hm"><dt>距离</dt><dd id="distance-value">--</dd></div>
+          <div class="hm"><dt>微活动</dt><dd id="micro-motion">--</dd></div>
+          <div class="hm"><dt>久坐计时</dt><dd id="sedentary-value">--</dd></div>
         </div>
       </div>
-      <div class="conn-pills" aria-label="连接状态">
-        <span id="pill-sensor" class="pill warn">传感器 · 等待</span>
-        <span id="pill-cloud" class="pill warn">云端 · 等待</span>
-        <span id="pill-local" class="pill ok">本地看板 · 在线</span>
+      <div class="scroll-hint" aria-hidden="true"></div>
+      <div class="hero-visual">
+        <canvas id="beam-canvas" width="640" height="420" aria-label="超声波束实时可视化"></canvas>
+        <div class="score-orbit">
+          <svg viewBox="0 0 120 120" class="score-ring">
+            <circle class="ring-bg" cx="60" cy="60" r="52"></circle>
+            <circle id="score-arc" class="ring-arc" cx="60" cy="60" r="52"></circle>
+          </svg>
+          <div class="score-center"><span id="score-value">--</span><small>FOCUS</small></div>
+        </div>
       </div>
-    </header>
+    </section>
 
-    <main class="dashboard-grid">
-      <section class="panel hero-panel" aria-labelledby="score-title">
-        <div class="hero-copy">
-          <p class="eyebrow">LIVE FOCUS STATE</p>
-          <h2 id="state-label">等待传感器</h2>
-          <p id="state-subtitle" class="muted">正在建立串口轮询与云端上报链路。</p>
-          <div class="hero-actions">
-            <button id="beep-button" class="primary-button" type="button">蜂鸣器反馈测试</button>
-            <button id="music-button" class="secondary-button" type="button">硬件警告音</button>
-            <button id="preview-button" class="secondary-button" type="button">试听音高预览</button>
-            <button id="calibrate-button" class="secondary-button" type="button">空场景校准</button>
-            <a class="secondary-button" href="/lab">Scenario Lab</a>
-            <span id="control-result" class="control-result" role="status"></span>
-          </div>
+    <!-- ============ 三大应用场景 ============ -->
+    <section class="scenarios" aria-label="三大应用场景">
+      <article class="scenario-card scenario-live" id="card-desk">
+        <div class="sc-head"><h3>FocusMate Desk Copilot</h3><span class="live-badge"><i></i>LIVE</span></div>
+        <p class="sc-zh">桌面专注陪伴 · presence / 屏幕距离 / 久坐微休息</p>
+        <dl class="sc-stats">
+          <div><dt>状态</dt><dd id="sc-desk-state">--</dd></div>
+          <div><dt>波束距离</dt><dd id="sc-desk-dist">--</dd></div>
+          <div><dt>干预建议</dt><dd id="sc-desk-intervention">--</dd></div>
+        </dl>
+        <p class="sc-note">当前硬件实时绑定中</p>
+      </article>
+      <article class="scenario-card scenario-idle" id="card-night">
+        <div class="sc-head"><h3>NightGuard Bed+Backrest</h3><span class="idle-badge">未部署</span></div>
+        <p class="sc-zh">夜间在床/离床趋势 · restlessness · 坐起风险 · 靠背姿态</p>
+        <p class="sc-desc">需要将节点刚性附着于床架/靠背安装几何；当前桌面几何下语义不成立,不提供伪实时结论。</p>
+        <a class="sc-link" href="/lab#scenarios" target="_blank" rel="noopener">查看仿真推演 →</a>
+      </article>
+      <article class="scenario-card scenario-idle" id="card-room">
+        <div class="sc-head"><h3>RoomPulse Doorway Energy</h3><span class="idle-badge">未部署</span></div>
+        <p class="sc-zh">门口穿越方向推断 · 房间 occupancy · 照明/HVAC 节能</p>
+        <p class="sc-desc">需要门口顶装几何与穿越标定;计数漂移会被显式标记,不会静默钳制。</p>
+        <a class="sc-link" href="/lab#scenarios" target="_blank" rel="noopener">查看仿真推演 →</a>
+      </article>
+    </section>
+
+    <!-- ============ AI 分析带 ============ -->
+    <section class="ai-strip" id="ai-strip" aria-label="AI 分析层">
+      <div class="ai-strip-head">
+        <span class="eyebrow">AI COPILOT · DeepSeek</span>
+        <span id="ai-status-pill" class="pill pill-muted">未启用</span>
+      </div>
+      <div id="ai-empty" class="ai-empty">等待首次分析。状态切换、久坐/过近发作与周期复查会触发 DeepSeek 分析;决策经白名单校验后只执行 LED/通知类动作。</div>
+      <div id="ai-body" class="ai-body hidden">
+        <p id="ai-summary" class="ai-summary">--</p>
+        <div class="ai-meta">
+          <span>模式 <b id="ai-pattern">--</b></span>
+          <span>置信度 <b id="ai-confidence">--</b></span>
+          <span>触发 <b id="ai-trigger">--</b></span>
+          <span>耗时/成本 <b id="ai-cost">--</b></span>
         </div>
-        <div class="score-wrap" aria-labelledby="score-title">
-          <div id="score-ring" class="score-ring" style="--score: 0">
-            <div class="score-inner">
-              <span id="score-title" class="score-label">Focus</span>
-              <strong id="score-value">--</strong>
-              <span class="score-unit">/ 100</span>
-            </div>
-          </div>
+        <ul id="ai-recommendations" class="ai-reco"></ul>
+        <p id="ai-actions" class="ai-actions">--</p>
+      </div>
+      <div class="ai-foot">
+        <button id="ai-analyze-button" class="ghost-button" type="button">立即分析</button>
+        <span id="ai-budget" class="ai-budget">--</span>
+      </div>
+    </section>
+
+    <footer class="footnote">
+      <strong>语义边界:</strong>超声波测距测量波束内最近反射面,IMU 姿态是传感器板自身姿态而非人体关节;presence/久坐/过近为概率代理变量,低置信时系统如实标注不确定。
+    </footer>
+  </main>
+
+  <!-- ============ 后台调试抽屉 ============ -->
+  <aside id="debug-drawer" class="debug-drawer" aria-label="后台调试">
+    <div class="drawer-head">
+      <h3>后台调试</h3>
+      <button id="debug-close" class="debug-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="drawer-scroll">
+      <section class="drawer-block">
+        <p class="eyebrow">CONTROLS</p>
+        <div class="control-row">
+          <button id="calibrate-button" class="ghost-button" type="button">空场景校准</button>
+          <button id="beep-button" class="ghost-button" type="button">蜂鸣器反馈测试</button>
+          <button id="music-button" class="ghost-button" type="button">硬件警告音</button>
+          <button id="preview-button" class="ghost-button" type="button">试听音乐预览</button>
         </div>
+        <p id="control-result" class="control-result"></p>
       </section>
-
-      <section class="panel chart-panel" aria-labelledby="chart-title">
-        <div class="panel-head">
-          <div>
-            <p class="eyebrow">TREND</p>
-            <h3 id="chart-title">距离与专注指数</h3>
-          </div>
-          <span id="sample-rate" class="soft-badge">--</span>
-        </div>
-        <canvas id="trend-canvas" height="230" aria-label="距离和专注指数趋势图"></canvas>
-        <div class="legend">
-          <span><i class="dot distance"></i>距离 cm</span>
-          <span><i class="dot score"></i>Focus score</span>
-          <span><i class="dot scenario"></i>Scenario score</span>
-        </div>
+      <section class="drawer-block">
+        <p class="eyebrow">TREND</p>
+        <canvas id="trend-canvas" width="560" height="220"></canvas>
+        <p class="legend"><i class="lg-d"></i>距离 cm <i class="lg-f"></i>Focus <i class="lg-s"></i>Scenario</p>
       </section>
-
-      <section class="panel metric-panel">
-        <p class="eyebrow">DISTANCE</p>
-        <div class="metric-row">
-          <strong id="distance-value">--</strong><span>cm</span>
-        </div>
-        <p id="distance-note" class="muted">超声测距等待数据</p>
-        <div class="threshold-bar" aria-hidden="true">
-          <span class="zone close">近</span><span class="zone normal">在座</span><span class="zone away">离开</span>
-        </div>
-      </section>
-
-      <section class="panel metric-panel">
-        <p class="eyebrow">PRESENCE</p>
-        <div class="metric-row compact">
-          <strong id="presence-value">--</strong>
-        </div>
-        <p id="sedentary-value" class="muted">久坐计时 --</p>
-        <p id="movement-value" class="muted">15 秒距离波动 --</p>
-      </section>
-
-      <section class="panel metric-panel">
-        <p class="eyebrow">ENVIRONMENT</p>
+      <section class="drawer-block">
+        <p class="eyebrow">METRICS</p>
         <dl class="kv-grid">
           <div><dt>温度</dt><dd id="temp-value">--</dd></div>
-          <div><dt>湿度</dt><dd id="humidity-value">--</dd></div>
-          <div><dt>气压</dt><dd id="pressure-value">--</dd></div>
-        </dl>
-      </section>
-
-      <section class="panel metric-panel">
-        <p class="eyebrow">BOARD ATTITUDE</p>
-        <dl class="kv-grid">
+          <div><dt>湿度</dt><dd id="hum-value">--</dd></div>
+          <div><dt>气压</dt><dd id="press-value">--</dd></div>
           <div><dt>Roll</dt><dd id="roll-value">--</dd></div>
           <div><dt>Pitch</dt><dd id="pitch-value">--</dd></div>
           <div><dt>Yaw</dt><dd id="yaw-value">--</dd></div>
         </dl>
-        <p id="tilt-note" class="warning-text hidden">传感器安装倾斜；IMU 不直接测量人体姿态</p>
+        <p id="tilt-note" class="warning-text hidden">传感器安装倾斜;IMU 不直接测量人体姿态</p>
       </section>
-
-      <section class="panel system-panel">
-        <div class="panel-head">
-          <div>
-            <p class="eyebrow">SYSTEM</p>
-            <h3>链路诊断</h3>
-          </div>
-        </div>
+      <section class="drawer-block">
+        <p class="eyebrow">SYSTEM</p>
         <dl class="system-list">
           <div><dt>MCU UID</dt><dd id="uid-value">--</dd></div>
           <div><dt>串口</dt><dd id="port-value">--</dd></div>
@@ -122,24 +156,15 @@
           <div><dt>上报计数</dt><dd id="uptime-value">--</dd></div>
           <div><dt>校准状态</dt><dd id="calibration-value">--</dd></div>
           <div><dt>传感器错误</dt><dd id="error-value">--</dd></div>
+          <div><dt>最后采样</dt><dd id="sample-rate">--</dd></div>
         </dl>
       </section>
-
-      <section class="panel events-panel">
-        <div class="panel-head">
-          <div>
-            <p class="eyebrow">EVENTS</p>
-            <h3>事件流</h3>
-          </div>
-        </div>
+      <section class="drawer-block">
+        <p class="eyebrow">EVENTS</p>
         <ol id="event-list" class="event-list"></ol>
       </section>
-    </main>
-
-    <footer class="footnote">
-      <strong>语义边界：</strong>IMU 的 roll/pitch/yaw 是传感器板自身姿态；人体“在座、离开、过近/趴桌”由超声距离时间序列推断。当前固件蜂鸣器为固定 4 kHz 方波，硬件警告音播放的是千本樱风格短动机节奏；“音高预览”由浏览器 WebAudio 合成，用于验证未来支持 TONE 后的旋律版本。
-    </footer>
-  </div>
+    </div>
+  </aside>
 
   <script src="/app.js" defer></script>
 </body>

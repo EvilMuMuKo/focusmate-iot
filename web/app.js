@@ -1,42 +1,214 @@
+/* FocusMate dashboard frontend.
+   Rendering contract: conclusion first, evidence second, debug in the drawer.
+   The beam canvas is a physical metaphor of the ultrasonic measurement:
+   the cone is the beam, the travelling arcs are pulse wavefronts, and the
+   glowing arc is the nearest reflecting surface at the measured distance. */
+
 const $ = (id) => document.getElementById(id);
-
-const presenceLabels = {
-  unknown: "状态未知",
-  present: "在座",
-  away: "离开",
-  uncertain: "不确定"
-};
-
-const presenceSubtitles = {
-  unknown: "还没有足够距离样本，正在建立基线。",
-  present: "检测到桌面附近持续目标；坐姿判断仅来自距离序列推断。",
-  away: "超声视野内没有稳定人体/物体反射，或距离已超过离开阈值。",
-  uncertain: "距离落在过渡区，或超声短暂无回波；建议结合安装位置校准阈值。"
-};
-
 let lastSnapshot = null;
 let fetchFailures = 0;
 
-function fmt(value, digits = 1, unit = "") {
+function fmt(value, digits, suffix) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
-  return `${Number(value).toFixed(digits)}${unit}`;
-}
-
-function fmtInt(value, unit = "") {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
-  return `${Math.round(Number(value))}${unit}`;
+  return `${Number(value).toFixed(digits)}${suffix || ""}`;
 }
 
 function timeLabel(ts) {
-  const d = new Date(ts * 1000);
-  return d.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const d = new Date(Number(ts) * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-function setPill(el, ok, text, warnWhenNotOk = true) {
-  el.classList.remove("ok", "warn", "bad");
-  el.classList.add(ok ? "ok" : (warnWhenNotOk ? "warn" : "bad"));
+const presenceLabels = {
+  present: "在座", away: "离开", active_focus: "活跃专注",
+  too_close: "距离过近", sedentary: "久坐", uncertain: "不确定",
+  mount_check: "安装自检", unknown: "连接中…",
+};
+
+const presenceSubtitles = {
+  present: "稳定占用且低微动，系统持续观察中。",
+  away: "距离证据不符合座位占用，计时已暂停。",
+  active_focus: "占用且存在正常微动，计入专注节律。",
+  uncertain: "有效回波不足或证据冲突，如实标注不确定。",
+  mount_check: "传感器安装姿态偏离基线，请检查固定与遮挡。",
+  unknown: "正在建立传感器链路。",
+};
+
+const interventionLabels = {
+  none: "无需干预，继续观察。",
+  posture_prompt: "建议调整屏幕距离或坐姿。",
+  gentle_distance_nudge: "距离过近已持续确认，建议柔和后移。",
+  micro_break_prompt: "建议进行一次短暂微休息。",
+  mount_self_check: "传感器安装姿态异常，请检查固定和遮挡。",
+  watchful_waiting: "坐起状态持续，建议保持关注。",
+  caregiver_check: "建议照护者确认现场状态。",
+  caregiver_check_suggested: "检测到离床风险，建议照护者确认。",
+  restlessness_trend_flag: "夜间活动趋势升高，当前仅记录趋势。",
+  energy_control_recommendation: "建议执行照明/HVAC 节能控制。",
+};
+
+function setPill(el, on, text) {
+  if (!el) return;
   el.textContent = text;
+  el.classList.toggle("on", !!on);
+  el.classList.toggle("off", !on);
 }
+
+/* ---------------- beam visualization ---------------- */
+
+const beam = {
+  waves: [],
+  lastWaveAt: 0,
+  displayDistance: null,
+  targetDistance: null,
+  valid: true,
+  confidence: 1,
+  startedAt: performance.now(),
+};
+
+function accentColor() {
+  return getComputedStyle(document.body).getPropertyValue("--accent").trim() || "#77dfc0";
+}
+
+function drawBeam(now) {
+  const canvas = $("beam-canvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width;
+  const H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const originX = W / 2;
+  const originY = H - 30;
+  const maxCm = 260;
+  const usableH = H - 74;
+  const cmToPx = usableH / maxCm;
+  const halfAngle = (21 * Math.PI) / 180;
+  const accent = accentColor();
+
+  // smooth physical follow
+  if (beam.targetDistance !== null && beam.targetDistance !== undefined) {
+    if (beam.displayDistance === null) beam.displayDistance = beam.targetDistance;
+    beam.displayDistance += (beam.targetDistance - beam.displayDistance) * 0.09;
+  }
+
+  // cone body
+  const coneLen = maxCm * cmToPx;
+  const spreadX = Math.tan(halfAngle) * coneLen;
+  const grad = ctx.createLinearGradient(0, originY, 0, originY - coneLen);
+  grad.addColorStop(0, hexToRgba(accent, 0.14));
+  grad.addColorStop(1, hexToRgba(accent, 0.0));
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(originX, originY);
+  ctx.lineTo(originX - spreadX, originY - coneLen);
+  ctx.lineTo(originX + spreadX, originY - coneLen);
+  ctx.closePath();
+  ctx.fill();
+
+  // cone edges
+  ctx.strokeStyle = hexToRgba(accent, 0.28);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(originX, originY);
+  ctx.lineTo(originX - spreadX, originY - coneLen);
+  ctx.moveTo(originX, originY);
+  ctx.lineTo(originX + spreadX, originY - coneLen);
+  ctx.stroke();
+
+  // ruler arcs every 50cm
+  ctx.font = "10px -apple-system, sans-serif";
+  for (let cm = 50; cm <= 250; cm += 50) {
+    const r = cm * cmToPx;
+    ctx.strokeStyle = "rgba(255,255,255,0.055)";
+    ctx.setLineDash([3, 5]);
+    ctx.beginPath();
+    ctx.arc(originX, originY, r, -Math.PI / 2 - halfAngle, -Math.PI / 2 + halfAngle, false);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(141,153,174,0.55)";
+    const lx = originX + Math.cos(-Math.PI / 2 + halfAngle + 0.06) * r;
+    const ly = originY + Math.sin(-Math.PI / 2 + halfAngle + 0.06) * r;
+    ctx.fillText(`${cm}`, lx + 2, ly + 3);
+  }
+
+  // pulse wavefronts
+  if (now - beam.lastWaveAt > 1150) {
+    beam.waves.push({ t0: now });
+    beam.lastWaveAt = now;
+  }
+  const waveSpeed = 150; // cm/s visual
+  beam.waves = beam.waves.filter((w) => (now - w.t0) / 1000 * waveSpeed < maxCm + 20);
+  for (const w of beam.waves) {
+    const traveled = ((now - w.t0) / 1000) * waveSpeed;
+    const r = traveled * cmToPx;
+    const alpha = Math.max(0, 0.4 - traveled / maxCm * 0.4);
+    ctx.strokeStyle = hexToRgba(accent, alpha);
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(originX, originY, r, -Math.PI / 2 - halfAngle, -Math.PI / 2 + halfAngle, false);
+    ctx.stroke();
+  }
+
+  // reflection surface at measured distance
+  if (beam.displayDistance !== null && beam.valid) {
+    const d = Math.max(4, Math.min(maxCm, beam.displayDistance));
+    const r = d * cmToPx;
+    const strong = Math.max(0.25, Math.min(1, beam.confidence));
+    // glow arc — the nearest reflecting surface
+    ctx.strokeStyle = hexToRgba(accent, 0.85 * strong);
+    ctx.lineWidth = 5;
+    ctx.lineCap = "round";
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 16 * strong;
+    ctx.beginPath();
+    ctx.arc(originX, originY, r, -Math.PI / 2 - halfAngle * 0.8, -Math.PI / 2 + halfAngle * 0.8, false);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    // distance annotation at arc center
+    const ax = originX;
+    const ay = originY - r;
+    ctx.fillStyle = hexToRgba(accent, 0.95);
+    ctx.font = "700 15px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(`${d.toFixed(0)} cm`, ax, Math.max(ay - 10, 16));
+    ctx.textAlign = "left";
+  } else if (!beam.valid) {
+    ctx.fillStyle = "rgba(141,153,174,0.7)";
+    ctx.font = "12px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("无有效回波", originX, originY - coneLen * 0.5);
+    ctx.textAlign = "left";
+  }
+
+  // sensor node
+  ctx.fillStyle = "#1c2333";
+  ctx.strokeStyle = hexToRgba(accent, 0.9);
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(originX - 26, originY - 4, 52, 22, 6);
+  ctx.fill();
+  ctx.stroke();
+  // emitter eyes
+  ctx.fillStyle = hexToRgba(accent, 0.95);
+  ctx.beginPath();
+  ctx.arc(originX - 11, originY + 7, 4.5, 0, Math.PI * 2);
+  ctx.arc(originX + 11, originY + 7, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  requestAnimationFrame(drawBeam);
+}
+
+function hexToRgba(hex, alpha) {
+  const h = hex.replace("#", "").trim();
+  if (h.length < 6) return `rgba(119,223,192,${alpha})`;
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
+/* ---------------- render pipeline ---------------- */
 
 function renderConnections(connections) {
   const serial = connections.serial || {};
@@ -47,47 +219,119 @@ function renderConnections(connections) {
 
 function renderHero(analysis, scenario) {
   const hasScenario = scenario && scenario.state;
-  const state = analysis.presence_state || "unknown";
-  const interventionLabels = {
-    none: "无需干预，继续观察。",
-    posture_prompt: "建议调整屏幕距离或坐姿。",
-    gentle_distance_nudge: "距离过近已持续确认，建议柔和后移。",
-    micro_break_prompt: "建议进行一次短暂微休息。",
-    mount_self_check: "传感器安装姿态异常，请检查固定和遮挡。",
-    watchful_waiting: "坐起状态持续，建议保持关注。",
-    caregiver_check: "建议照护者确认现场状态。",
-    caregiver_check_suggested: "检测到离床风险，建议照护者确认。",
-    restlessness_trend_flag: "夜间活动趋势升高，当前仅记录趋势。",
-    energy_control_recommendation: "建议执行照明/HVAC 节能控制。",
-  };
-  $("state-label").textContent = hasScenario ? (scenario.state_label || scenario.state) : (presenceLabels[state] || state);
-  const confidenceText = hasScenario && scenario.confidence !== undefined ? `置信度 ${Math.round(Number(scenario.confidence) * 100)}%。` : "";
-  $("state-subtitle").textContent = hasScenario
-    ? `${interventionLabels[scenario.intervention] || interventionLabels.none}${confidenceText}`
-    : (presenceSubtitles[state] || "正在分析传感器输入。");
-  const scoreValue = hasScenario ? scenario.score : analysis.focus_score;
-  const score = Number(scoreValue || 0);
-  $("score-value").textContent = scoreValue === undefined ? "--" : Math.round(score);
-  $("score-ring").style.setProperty("--score", Math.max(0, Math.min(100, score)));
+  const stateKey = hasScenario ? (scenario.state || "unknown") : (analysis.presence_state || "unknown");
+  document.body.dataset.state = stateKey;
+
+  $("state-label").textContent = hasScenario ? (scenario.state_label || presenceLabels[stateKey] || stateKey) : (presenceLabels[stateKey] || stateKey);
+  const copy = hasScenario
+    ? (interventionLabels[scenario.intervention] || interventionLabels.none)
+    : (presenceSubtitles[stateKey] || "正在分析传感器输入。");
+  $("state-sub").textContent = copy;
+
+  const confidence = hasScenario && scenario.confidence !== undefined ? Number(scenario.confidence) : null;
+  $("confidence-fill").style.width = confidence === null ? "0%" : `${Math.round(confidence * 100)}%`;
+  $("confidence-text").textContent = confidence === null ? "置信度 --" : `置信度 ${Math.round(confidence * 100)}%`;
+
+  const scoreValue = hasScenario ? (scenario.score ?? scenario.focus_score) : analysis.focus_score;
+  const score = Math.max(0, Math.min(100, Number(scoreValue || 0)));
+  $("score-value").textContent = scoreValue === undefined || scoreValue === null ? "--" : Math.round(score);
+  const circumference = 2 * Math.PI * 52;
+  $("score-arc").style.strokeDashoffset = String(circumference * (1 - score / 100));
+
+  // hero metrics
+  $("presence-value").textContent = presenceLabels[analysis.presence_state] || (hasScenario ? presenceLabels[stateKey] : "--") || "--";
+  const displayDistance = analysis.filtered_distance ?? (scenario && scenario.distance) ?? null;
+  $("distance-value").innerHTML = displayDistance === null || displayDistance === undefined
+    ? "--" : `${Number(displayDistance).toFixed(1)}<small>cm</small>`;
+  const microStd = scenario && scenario.features_5s && scenario.features_5s.std !== undefined ? scenario.features_5s.std : null;
+  $("micro-motion").innerHTML = microStd === null ? "--" : `${Number(microStd).toFixed(2)}<small>cm/5s</small>`;
+  const sedentary = Number((scenario && scenario.sedentary_seconds) || analysis.sedentary_seconds || 0);
+  $("sedentary-value").innerHTML = sedentary > 1
+    ? `${Math.floor(sedentary / 60)}<small>分</small>${Math.round(sedentary % 60)}<small>秒</small>`
+    : "--";
+
+  // beam targets
+  const rawDist = (lastSnapshot && lastSnapshot.raw && lastSnapshot.raw.distance);
+  beam.targetDistance = (displayDistance !== null && displayDistance !== undefined) ? Number(displayDistance) : (rawDist !== undefined ? Number(rawDist) : null);
+  beam.valid = analysis.distance_valid !== false;
+  beam.confidence = confidence === null ? 0.7 : confidence;
 }
 
-function renderMetrics(raw, analysis) {
-  const displayDistance = analysis.filtered_distance ?? raw.distance;
-  $("distance-value").textContent = displayDistance === null || displayDistance === undefined ? "--" : Number(displayDistance).toFixed(1);
-  const distanceNote = analysis.distance_valid
-    ? (analysis.too_close ? "距离低于过近阈值，可能为趴桌/凑近" : "距离回波有效")
-    : "当前无有效超声回波";
-  $("distance-note").textContent = distanceNote;
+function renderScenarioCards(analysis, scenario) {
+  const hasScenario = scenario && scenario.state;
+  $("sc-desk-state").textContent = hasScenario ? (scenario.state_label || scenario.state) : "--";
+  const dist = analysis.filtered_distance ?? (scenario && scenario.distance);
+  $("sc-desk-dist").textContent = dist === null || dist === undefined ? "--" : `${Number(dist).toFixed(1)} cm`;
+  $("sc-desk-intervention").textContent = hasScenario
+    ? (interventionLabels[scenario.intervention] || "无需干预").replace("。", "")
+    : "--";
+}
 
-  $("presence-value").textContent = presenceLabels[analysis.presence_state] || "--";
-  const sedentary = Number(analysis.sedentary_seconds || 0);
-  $("sedentary-value").textContent = sedentary > 0 ? `微活动不足 ${Math.floor(sedentary / 60)} 分 ${Math.round(sedentary % 60)} 秒` : "久坐计时 --";
-  $("movement-value").textContent = `15 秒距离波动 ${fmt(analysis.movement_range_15s_cm, 2, " cm")}`;
+const TRIGGER_LABELS = {
+  state_transition: "状态切换", close_episode: "持续过近", sedentary_onset: "久坐",
+  presence_change: "在座变化", mount_check: "安装自检", heartbeat: "周期复查", manual: "手动",
+};
 
+function renderAi(ai) {
+  const pill = $("ai-status-pill");
+  const empty = $("ai-empty");
+  const body = $("ai-body");
+  const line = $("ai-line");
+  const lineText = $("ai-line-text");
+  if (!pill) return;
+  if (!ai || !ai.enabled) {
+    pill.textContent = "未启用";
+    pill.className = "pill pill-muted";
+    empty.classList.remove("hidden");
+    body.classList.add("hidden");
+    line.classList.add("hidden");
+    $("ai-budget").textContent = "";
+    return;
+  }
+  const statusLabels = { running: "运行中", budget_exhausted: "预算耗尽", error_auth: "密钥错误", error_quota: "余额不足", disabled: "未启用" };
+  pill.textContent = statusLabels[ai.status] || ai.status || "运行中";
+  pill.className = ai.status === "running" ? "pill pill-ok" : "pill pill-warn";
+  $("ai-budget").textContent = `累计 ¥${(ai.total_cost_cny || 0).toFixed(4)} / 上限 ¥${(ai.budget_cap_cny || 0).toFixed(2)} · ${ai.total_calls || 0} 次调用`;
+  const last = ai.last_analysis;
+  if (!last) {
+    empty.classList.remove("hidden");
+    body.classList.add("hidden");
+    line.classList.add("hidden");
+    return;
+  }
+  empty.classList.add("hidden");
+  body.classList.remove("hidden");
+  if (last.summary) {
+    line.classList.remove("hidden");
+    lineText.textContent = last.summary;
+  } else {
+    line.classList.add("hidden");
+  }
+  $("ai-summary").textContent = last.summary || "--";
+  $("ai-pattern").textContent = last.pattern || "--";
+  $("ai-confidence").textContent = last.confidence != null ? `${Math.round(last.confidence * 100)}%${last.abstain ? " · 弃权" : ""}` : "--";
+  $("ai-trigger").textContent = `${TRIGGER_LABELS[last.trigger] || last.trigger || "--"} · ${last.ts ? timeLabel(last.ts) : ""}`;
+  $("ai-cost").textContent = `${last.latency_seconds || "--"}s · ¥${(last.cost_cny || 0).toFixed(4)}`;
+  const reco = $("ai-recommendations");
+  reco.innerHTML = "";
+  for (const item of (last.recommendations || []).slice(0, 2)) {
+    const li = document.createElement("li");
+    li.textContent = item;
+    reco.appendChild(li);
+  }
+  const executed = (last.actions_executed || []).map((a) => a.type === "notify" ? `通知「${(a.message || "").slice(0, 18)}」` : `${a.type} led${a.led || ""}`);
+  const rejected = (last.actions_rejected || []).length;
+  const parts = [];
+  if (executed.length) parts.push(`已执行：${executed.join("、")}`);
+  if (rejected) parts.push(`校验拒绝 ${rejected} 项`);
+  if (!parts.length) parts.push("本轮无动作");
+  $("ai-actions").textContent = parts.join(" · ");
+}
+
+function renderDebugMetrics(raw, analysis) {
   $("temp-value").textContent = fmt(raw.temperature, 1, " °C");
-  $("humidity-value").textContent = fmt(raw.humidity, 1, " %");
-  $("pressure-value").textContent = fmt(raw.pressure, 1, " hPa");
-
+  $("hum-value").textContent = fmt(raw.humidity, 1, " %");
+  $("press-value").textContent = fmt(raw.pressure, 1, " hPa");
   $("roll-value").textContent = fmt(raw.roll, 1, "°");
   $("pitch-value").textContent = fmt(raw.pitch, 1, "°");
   $("yaw-value").textContent = fmt(raw.yaw, 1, "°");
@@ -106,8 +350,7 @@ function renderSystem(raw, snapshot) {
   const calibration = snapshot.calibration || {};
   const calibrationLabels = { loaded: "已加载", capturing: "采集中", failed: "失败", not_calibrated: "未校准" };
   $("calibration-value").textContent = calibrationLabels[calibration.status] || calibration.status || "--";
-  const sampleTs = raw.sample_ts ? timeLabel(raw.sample_ts) : "--";
-  $("sample-rate").textContent = `最后采样 ${sampleTs}`;
+  $("sample-rate").textContent = raw.sample_ts ? timeLabel(raw.sample_ts) : "--";
 }
 
 function renderEvents(events) {
@@ -119,95 +362,55 @@ function renderEvents(events) {
     list.appendChild(li);
     return;
   }
-  for (const event of events.slice(0, 12)) {
+  for (const event of events.slice(0, 30)) {
     const li = document.createElement("li");
     const time = document.createElement("span");
     time.className = "event-time";
     time.textContent = event.ts ? timeLabel(event.ts) : "--";
-    const body = document.createElement("span");
+    const bodyEl = document.createElement("span");
     const detail = event.details && event.details.message ? ` · ${event.details.message}` : "";
-    body.textContent = `${event.level || "info"} / ${event.message || "event"}${detail}`;
-    li.append(time, body);
+    bodyEl.textContent = `${event.level || "info"} / ${event.message || "event"}${detail}`;
+    li.append(time, bodyEl);
     list.appendChild(li);
   }
 }
 
 function drawChart(series) {
   const canvas = $("trend-canvas");
+  if (!canvas) return;
   const ctx = canvas.getContext("2d");
-  const dpr = window.devicePixelRatio || 1;
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight || 230;
-  if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-  }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const width = canvas.width;
+  const height = canvas.height;
   ctx.clearRect(0, 0, width, height);
-
-  const pad = { left: 42, right: 42, top: 18, bottom: 28 };
-  const plotW = width - pad.left - pad.right;
-  const plotH = height - pad.top - pad.bottom;
-  ctx.strokeStyle = "rgba(255,255,255,0.07)";
-  ctx.lineWidth = 1;
-  ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
-  ctx.fillStyle = "rgba(141,153,174,0.85)";
-  for (let i = 0; i <= 4; i += 1) {
-    const y = pad.top + (plotH * i) / 4;
-    ctx.beginPath();
-    ctx.moveTo(pad.left, y);
-    ctx.lineTo(width - pad.right, y);
-    ctx.stroke();
-  }
-
-  const rows = (series || []).filter((r) => r && r.ts);
-  if (rows.length < 2) {
-    ctx.fillStyle = "rgba(141,153,174,0.8)";
-    ctx.fillText("等待足够样本绘制趋势…", pad.left, pad.top + 28);
+  if (!series || series.length < 2) {
+    ctx.fillStyle = "rgba(141,153,174,0.6)";
+    ctx.font = "12px sans-serif";
+    ctx.fillText("等待数据…", 12, height / 2);
     return;
   }
+  const pad = { left: 34, right: 34, top: 12, bottom: 18 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
 
-  const minTs = rows[0].ts;
-  const maxTs = rows[rows.length - 1].ts;
-  const span = Math.max(1, maxTs - minTs);
-  const xFor = (ts) => pad.left + ((ts - minTs) / span) * plotW;
-  const distanceY = (v) => pad.top + plotH - (Math.max(0, Math.min(150, v)) / 150) * plotH;
-  const scoreY = (v) => pad.top + plotH - (Math.max(0, Math.min(100, v)) / 100) * plotH;
-
-  function lineFor(key, yFor, color, widthPx) {
+  function lineFor(key, yOf, color, widthLine) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = widthLine;
     ctx.beginPath();
     let started = false;
-    for (const row of rows) {
-      const value = row[key];
-      if (value === null || value === undefined || Number.isNaN(Number(value))) {
-        started = false;
-        continue;
-      }
-      const x = xFor(row.ts);
-      const y = yFor(Number(value));
-      if (!started) {
-        ctx.moveTo(x, y);
-        started = true;
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
-    ctx.strokeStyle = color;
-    ctx.lineWidth = widthPx;
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
+    series.forEach((pt, idx) => {
+      const v = pt[key];
+      if (v === null || v === undefined) return;
+      const x = pad.left + (idx / (series.length - 1)) * plotW;
+      const y = pad.top + plotH - yOf(Number(v)) * plotH;
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    });
     ctx.stroke();
   }
-
+  const distanceY = (v) => Math.max(0, Math.min(1, v / 150));
+  const scoreY = (v) => Math.max(0, Math.min(1, v / 100));
   lineFor("filtered_distance", distanceY, "rgba(255,159,67,0.95)", 2.2);
   lineFor("focus_score", scoreY, "rgba(119,223,192,0.95)", 2.0);
   lineFor("scenario_score", scoreY, "rgba(143,124,255,0.9)", 1.7);
-
-  ctx.fillStyle = "rgba(141,153,174,0.85)";
-  ctx.fillText("150cm", 6, pad.top + 4);
-  ctx.fillText("0", 28, pad.top + plotH + 4);
-  ctx.fillText("100", width - 32, pad.top + 4);
-  ctx.fillText("score", width - 46, pad.top + plotH + 4);
 }
 
 function render(snapshot) {
@@ -216,7 +419,9 @@ function render(snapshot) {
   const analysis = snapshot.analysis || {};
   renderConnections(snapshot.connections || {});
   renderHero(analysis, snapshot.scenario || {});
-  renderMetrics(raw, analysis);
+  renderScenarioCards(analysis, snapshot.scenario || {});
+  renderAi(snapshot.ai || {});
+  renderDebugMetrics(raw, analysis);
   renderSystem(raw, snapshot);
   renderEvents(snapshot.events || []);
   drawChart(snapshot.series || []);
@@ -231,11 +436,10 @@ async function pollState() {
     render(snapshot);
   } catch (error) {
     fetchFailures += 1;
-    if (fetchFailures > 2) {
-      setPill($("pill-local"), false, "本地看板 · API 失联", false);
-    }
   }
 }
+
+/* ---------------- controls ---------------- */
 
 async function sendControl(button, body, successText) {
   const result = $("control-result");
@@ -245,7 +449,7 @@ async function sendControl(button, body, successText) {
     const response = await fetch("/api/control", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
     });
     const payload = await response.json();
     result.textContent = payload.ok ? successText : `未成功：${payload.message || payload.error || "unknown"}`;
@@ -300,25 +504,39 @@ async function previewMusic() {
         osc.start(cursor);
         osc.stop(cursor + duration + 0.02);
       }
-      cursor += (note.duration_ms + note.gap_ms) / 1000;
+      cursor += duration;
     }
-    result.textContent = "正在播放浏览器音高预览";
-    window.setTimeout(() => ctx.close(), Math.ceil((cursor - start) * 1000) + 250);
+    result.textContent = "浏览器音高预览播放中";
   } catch (error) {
-    result.textContent = "音高预览失败";
+    result.textContent = "预览失败";
   } finally {
     button.disabled = false;
-    window.setTimeout(() => { result.textContent = ""; }, 5200);
+    window.setTimeout(() => { result.textContent = ""; }, 4200);
   }
 }
 
-window.addEventListener("resize", () => {
-  if (lastSnapshot) drawChart(lastSnapshot.series || []);
+async function requestAiAnalyze() {
+  await sendControl($("ai-analyze-button"), { action: "ai_analyze" }, "已请求一次 AI 分析（约数秒后刷新）");
+}
+
+/* ---------------- boot ---------------- */
+
+$("debug-toggle").addEventListener("click", () => {
+  $("debug-drawer").classList.toggle("open");
+});
+$("debug-close").addEventListener("click", () => {
+  $("debug-drawer").classList.remove("open");
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") $("debug-drawer").classList.remove("open");
 });
 
 $("beep-button").addEventListener("click", beepTest);
 $("music-button").addEventListener("click", playHardwareMusic);
 $("preview-button").addEventListener("click", previewMusic);
 $("calibrate-button").addEventListener("click", startCalibration);
+$("ai-analyze-button").addEventListener("click", requestAiAnalyze);
+
 pollState();
 window.setInterval(pollState, 1000);
+requestAnimationFrame(drawBeam);
