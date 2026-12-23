@@ -335,3 +335,27 @@ body {
   .hud-bottom { bottom: 16px; max-width: 94vw; overflow-x: auto; }
   .sc-tab { font-size: 11.5px; padding: 7px 13px; }
 }
+
+/* unmistakable demo-mode ribbon */
+.demo-ribbon {
+  position: fixed; top: 42px; right: -78px; z-index: 30;
+  width: 300px;
+  transform: rotate(38deg);
+  background: repeating-linear-gradient(45deg, rgba(255,179,92,0.92) 0 14px, rgba(230,140,50,0.92) 14px 28px);
+  color: #1a0e02; font-weight: 700; font-size: 12px;
+  padding: 7px 0;
+  text-align: center; line-height: 1.35;
+  box-shadow: 0 3px 18px rgba(0,0,0,0.5);
+  pointer-events: none;
+}
+.demo-ribbon span { display: block; font-size: 9.5px; font-weight: 500; }
+.chip-clock {
+  display: block; font-family: var(--mono); font-style: normal;
+  font-size: 9px; color: var(--text-faint); margin-top: 2px;
+}
+.chip label em.tick {
+  display: inline-block; width: 5px; height: 5px; border-radius: 50%;
+  background: var(--accent); margin-left: 5px; vertical-align: 2px;
+  transition: opacity 0.12s; opacity: 0.25;
+}
+.chip label em.tick.flash { opacity: 1; box-shadow: 0 0 6px var(--accent); }
