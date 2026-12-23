@@ -282,9 +282,23 @@ function renderAiStrip(snapshot) {
   const last = ai.last_analysis;
   const heroText = last && (last.headline || last.summary);
   if (!heroText) { line.classList.add("hidden"); return; }
+  // freshness contract: the analysis is a snapshot of the moment it was
+  // triggered. If the engine state has moved on since, the strip must not
+  // masquerade as a live conclusion — mark it stale or hide it.
+  const now = Number(snapshot.server_ts || Date.now() / 1000);
+  const ageSec = last.ts ? Math.max(0, now - last.ts) : 0;
+  const currentState = (snapshot.scenario || {}).state;
+  const stateMovedOn = last.engine_state && currentState && last.engine_state !== currentState;
+  const stale = stateMovedOn || ageSec > 300;
+  if (stale && ageSec > 600) { line.classList.add("hidden"); return; }
   line.classList.remove("hidden");
-  line.dataset.mood = last.mood || "calm";
+  line.dataset.mood = stale ? "stale" : (last.mood || "calm");
+  const ageLabel = ageSec < 60 ? "刚刚" : ageSec < 3600 ? `${Math.round(ageSec / 60)}分钟前` : `${Math.round(ageSec / 3600)}小时前`;
+  const prefix = stale ? `此前的判断 · ` : "";
   $("ai-line-text").textContent = heroText;
+  const chip = line.querySelector(".ai-chip");
+  if (chip) chip.textContent = stale ? `AI ${ageLabel}` : "AI";
+  line.title = `${ageLabel}的分析${stateMovedOn ? " · 引擎状态已变化,等待新一轮分析" : ""}`;
 }
 
 /* ---------------- homepage calibration bar ---------------- */
