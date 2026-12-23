@@ -12,6 +12,7 @@
 body[data-state="present"], body[data-state="active_focus"] { --accent: #77dfc0; }
 body[data-state="away"] { --accent: #5d7ea8; }
 body[data-state="too_close"] { --accent: #ffb35c; }
+body[data-state="posture_strain"] { --accent: #ff8a5c; }
 body[data-state="sedentary"] { --accent: #b08cff; }
 body[data-state="uncertain"], body[data-state="unknown"] { --accent: #8d99ae; }
 body[data-state="mount_check"] { --accent: #ff6b6b; }
