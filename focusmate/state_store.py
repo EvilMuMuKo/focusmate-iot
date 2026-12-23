@@ -10,9 +10,11 @@ from typing import Any, Deque, Dict, List, Optional
 
 
 class StateStore:
-    def __init__(self, series_size: int = 360, event_size: int = 80):
+    def __init__(self, series_size: int = 360, event_size: int = 80, timeline_size: int = 18000):
         self._lock = threading.RLock()
         self._series: Deque[Dict[str, Any]] = deque(maxlen=series_size)
+        self._timeline: Deque[Dict[str, Any]] = deque(maxlen=timeline_size)
+        self._timeline_last_ts: float = 0.0
         self._events: Deque[Dict[str, Any]] = deque(maxlen=event_size)
         self._state: Dict[str, Any] = {
             "started_at": time.time(),
@@ -28,6 +30,10 @@ class StateStore:
             "calibration": {"status": "not_calibrated"},
             "ai": {"enabled": False, "status": "disabled"},
         }
+
+    def timeline_rows(self, since_ts: float = 0.0) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._timeline if float(r.get("ts") or 0.0) >= float(since_ts)]
 
     def set_connection(self, name: str, connected: bool, detail: str = "", **extra: Any) -> None:
         with self._lock:
@@ -63,7 +69,26 @@ class StateStore:
 
     def update_sample(self, sample: Dict[str, Any], analysis: Dict[str, Any], scenario: Optional[Dict[str, Any]] = None) -> None:
         clean_sample = copy.deepcopy(sample)
+        scenario = scenario or {}
         with self._lock:
+            ts_val = clean_sample.get("sample_ts", time.time())
+            try:
+                tsf = float(ts_val)
+            except (TypeError, ValueError):
+                tsf = time.time()
+            if tsf - self._timeline_last_ts >= 0.95:
+                self._timeline_last_ts = tsf
+                self._timeline.append({
+                    "ts": tsf,
+                    "state": scenario.get("state"),
+                    "focus": scenario.get("focus_score"),
+                    "bout": scenario.get("sedentary_seconds"),
+                    "seated": scenario.get("presence_confirmed"),
+                    "anchor": scenario.get("anchor_center_cm"),
+                    "dev": scenario.get("posture_deviation_cm"),
+                    "disturb": scenario.get("disturbance_active"),
+                    "raw": clean_sample.get("distance"),
+                })
             self._state["raw"] = clean_sample
             self._state["analysis"] = copy.deepcopy(analysis)
             self._state["scenario"] = copy.deepcopy(scenario or {})

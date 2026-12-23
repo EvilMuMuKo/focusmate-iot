@@ -26,7 +26,7 @@ from . import __version__
 from .ai_layer import AiLayer
 from .analytics import FocusAnalyzer
 from .buzzer_music import BuzzerMusicPlayer, get_pattern, public_patterns
-from .calibration import CalibrationError, load_calibration, save_calibration, summarize_empty_scene
+from .calibration import CalibrationError, load_calibration, save_calibration, summarize_empty_scene, summarize_seated_scene
 from .dashboard import DashboardServer
 from .mqtt_gateway import ThingsPanelMqtt
 from .protocol import cmd_beep, cmd_reset, cmd_set_key_state, cmd_set_led, cmd_set_led_all
@@ -213,17 +213,24 @@ class FocusMateBridge:
         if capture is None:
             return
         capture.setdefault("samples", []).append(copy.deepcopy(sample))
+        # refresh capture progress so the dashboard progress bar moves
+        self.state.set_calibration(self._calibration_status())
         elapsed = time.monotonic() - float(capture.get("started") or time.monotonic())
         if elapsed < float(capture.get("duration") or 8.0):
             return
         try:
-            calibration = summarize_empty_scene(self.scenario_profile, capture.get("samples") or [], float(capture.get("duration") or elapsed))
+            if capture.get("kind") == "seated":
+                from .calibration import summarize_seated_scene
+                calibration = summarize_seated_scene(self.scenario_profile, capture.get("samples") or [], float(capture.get("duration") or elapsed))
+            else:
+                calibration = summarize_empty_scene(self.scenario_profile, capture.get("samples") or [], float(capture.get("duration") or elapsed))
             save_calibration(self.calibration_path, calibration)
             self.calibration = calibration
             self.scenario_engine.apply_calibration(calibration)
             self._calibration_capture = None
             self.state.set_calibration(self._calibration_status())
-            self.state.add_event("calibration", "Empty-scene calibration completed", calibration.to_dict())
+            kind_label = "Seated-reference" if capture.get("kind") == "seated" else "Empty-scene"
+            self.state.add_event("calibration", "%s calibration completed" % kind_label, calibration.to_dict())
             if self.mqtt.connected:
                 self.mqtt.publish_attributes(self.build_attributes())
         except CalibrationError as exc:
@@ -283,6 +290,7 @@ class FocusMateBridge:
             "query": ("query_all", {}),
             "play_music": ("play_alert_music", {}),
             "start_calibration": ("start_calibration", {"duration_seconds": payload.get("duration_seconds", payload.get("duration", 8))}),
+            "start_seated_calibration": ("start_seated_calibration", {"duration_seconds": payload.get("duration_seconds", payload.get("duration", 20))}),
             "cancel_calibration": ("cancel_calibration", {}),
             "calibration_status": ("calibration_status", {}),
             "reset_occupancy": ("reset_occupancy", {"count": payload.get("count", 0)}),
@@ -726,6 +734,17 @@ class FocusMateBridge:
             self.state.set_calibration(self._calibration_status())
             self.state.add_event("calibration", "Empty-scene calibration started", {"duration_seconds": duration, "profile": self.scenario_profile})
             return {"ok": True, "message": "empty-scene calibration capturing for %.1fs" % duration}
+        if method == "start_seated_calibration":
+            if self._calibration_capture is not None:
+                return {"ok": False, "error": "CALIBRATION_ACTIVE", "message": "a calibration capture is already running"}
+            try:
+                duration = max(10.0, min(40.0, float(params.get("duration_seconds", 20.0))))
+            except Exception:
+                duration = 20.0
+            self._calibration_capture = {"started": time.monotonic(), "duration": duration, "samples": [], "kind": "seated"}
+            self.state.set_calibration(self._calibration_status())
+            self.state.add_event("calibration", "Seated-reference calibration started", {"duration_seconds": duration, "profile": self.scenario_profile})
+            return {"ok": True, "message": "seated-reference calibration capturing for %.1fs — work naturally" % duration}
         if method == "cancel_calibration":
             if self._calibration_capture is None:
                 return {"ok": True, "message": "no calibration capture active"}

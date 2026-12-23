@@ -36,6 +36,29 @@ SCENARIO_DEFAULTS: Dict[str, Dict[str, Any]] = {
         # postural strain appears as a sustained positive deviation from the
         # adaptively learned seated baseline, not as an absolute threshold.
         "mount_mode": "front",
+        # --- desktop anchored-occupancy model (mount_mode=desktop) ---
+        # seated band half-width floor; the effective band also scales with
+        # the calibration noise estimate (median absolute deviation)
+        "desk_band_min_cm": 7.0,
+        "desk_band_mad_scale": 3.5,
+        # away evidence: readings sustained beyond band_upper*far_factor or
+        # invalid/echo-less frames, accumulating continuously
+        "desk_far_factor": 1.45,
+        # away evidence requires distance beyond anchor by at least this
+        # absolute margin — in desktop geometry the resting torso echoes at
+        # +20cm over the typing position and must never count as absence;
+        # true absence reads as ceiling/far-wall/no-echo far beyond this
+        "desk_far_margin_min_cm": 45.0,
+        "desk_seated_confirm_seconds": 4.0,
+        "desk_away_confirm_seconds": 10.0,
+        "desk_uncertain_valid_ratio": 0.3,
+        # continuous focus integrator: charges during stable seated work,
+        # discharged by disturbance events and sustained disturbance
+        "focus_charge_per_s": 1.6,
+        "focus_disturb_drop": 4.0,
+        "focus_disturb_discharge_per_s": 2.2,
+        "focus_away_decay_per_s": 1.5,
+        "focus_spike_innovation_cm": 9.0,
         "seat_baseline_time_constant_seconds": 75.0,
         "seat_baseline_max_jump_cm": 25.0,
         "strain_min_deviation_cm": 11.0,
@@ -227,6 +250,17 @@ class ScenarioEngine:
         self.strain_seconds = 0.0
         self.strain_release_timer = 0.0
         self.strain_active = False
+        # anchored-occupancy model state (desktop)
+        self.anchor_center_cm: Optional[float] = None
+        self.anchor_halfwidth_cm: float = 8.0
+        self.anchor_source: str = ""
+        self.seated_evidence_seconds = 0.0
+        self.away_evidence_seconds = 0.0
+        self.seated_confirmed = False
+        self.seated_bout_seconds = 0.0
+        self.focus_level = 50.0
+        self.disturbance_active = False
+        self.disturbance_seconds = 0.0
 
         # NightGuard state
         self.last_occupied_ts: Optional[float] = None
@@ -307,6 +341,7 @@ class ScenarioEngine:
         base.update({
             "ts": round(ts, 3),
             "dt": round(dt, 3),
+            "raw_distance": finite_float(sample.get("distance")),
             "cp_probability": round(float(self.last_cp.get("cp_probability", 0.0)), 4),
             "map_run_length": round(float(self.last_cp.get("map_run_length", 0.0)), 2),
             "cusum_alarm": bool(self.last_cusum.get("alarm", False)),
@@ -332,6 +367,12 @@ class ScenarioEngine:
         pitch = float(getattr(calibration, "pitch_deg", 0.0))
         self.mount_baseline = (roll, pitch)
         self.measurement_noise_cm = max(0.15, float(getattr(calibration, "distance_noise_cm", self.measurement_noise_cm)))
+        seated_center = getattr(calibration, "seated_center_cm", None)
+        if seated_center is not None and self.profile == "desk_copilot":
+            self.anchor_center_cm = float(seated_center)
+            spread = float(getattr(calibration, "seated_spread_cm", None) or 2.0)
+            self.anchor_halfwidth_cm = max(float(self.cfg.get("desk_band_min_cm", 7.0)), float(self.cfg.get("desk_band_mad_scale", 3.5)) * spread)
+            self.anchor_source = "calibration"
         if self.profile == "desk_copilot":
             if "presence_max_cm" not in self.user_overrides:
                 self.cfg["presence_max_cm"] = max(35.0, empty * 0.60)
@@ -385,6 +426,8 @@ class ScenarioEngine:
         dt = float(base["dt"])
         distance = base.get("distance")
         cfg = self.cfg
+        if str(cfg.get("mount_mode") or "front") == "desktop":
+            return self._update_desk_anchored(base)
         if distance is not None:
             # Logistic range evidence. This is a calibrated proxy, not a body-pose posterior.
             evidence = _sigmoid((float(cfg["presence_max_cm"]) - float(distance)) / 8.0)
@@ -611,6 +654,249 @@ class ScenarioEngine:
             "strain_seconds": round(self.strain_seconds, 2),
             "strain_active": bool(self.strain_active),
             "sedentary_seconds": round(self.sedentary_seconds, 1),
+            "risk_score": round(100.0 - focus_score, 1),
+            "intervention": intervention,
+            "event": event,
+        }
+
+    # --------------------------------------------- desktop anchored occupancy
+    def _update_desk_anchored(self, base: Dict[str, Any]) -> Dict[str, Any]:
+        """Anchored-occupancy model for desktop upward-facing placement.
+
+        Design, following dual-threshold counting occupancy literature and
+        sitting-bout sedentary research:
+        - one calibrated (or bootstrapped) seated anchor with a noise-scaled
+          band; everything inside the band is continuously seated
+        - away evidence accumulates ONLY from far readings or sustained invalid
+          echo — near-side excursions mean something physical is close, which
+          is never evidence of absence
+        - a wide mid-zone between band edge and far threshold acts as designed
+          redundancy: state never flips on transient readings
+        - focus is a continuous integrator, not a state lookup: it charges
+          during stable seated work and takes discrete hits on disturbance
+          events (innovation spikes), decaying gently while disturbed/away
+        - sedentary time is the sitting-bout length, per bout-based research:
+          any continuous seated occupancy accumulates it, confirmed absence
+          resets it
+        """
+        ts = float(base["ts"])
+        dt = float(base["dt"])
+        distance = base.get("distance")
+        cfg = self.cfg
+
+        # anchor bootstrap: before any calibration, seed the anchor only from
+        # a STABLE window of readings — anchoring on a single first frame can
+        # capture a transient empty scene and poison every later judgment.
+        if self.anchor_center_cm is None:
+            raw = base.get("raw_distance")
+            win = getattr(self, "_boot_window", None)
+            if win is None:
+                win = self._boot_window = []
+            if raw is not None:
+                win.append((ts, float(raw)))
+            # count-based window, rate-agnostic: last 12 samples spanning at
+            # least 4 seconds of real time
+            self._boot_window = win = win[-12:]
+            span = (win[-1][0] - win[0][0]) if len(win) > 1 else 0.0
+            if len(win) >= 8 and span >= 4.0:
+                vals = sorted(v for (_t, v) in win)
+                med = vals[len(vals) // 2]
+                mad = sorted(abs(v - med) for v in vals)[len(vals) // 2]
+                # MAD is the right stability statistic: oscillation around the
+                # modal working position does not inflate it, unlike spread.
+                if mad <= 8.0:
+                    self.anchor_center_cm = med
+                    self.anchor_halfwidth_cm = max(float(cfg["desk_band_min_cm"]), float(cfg["desk_band_mad_scale"]) * max(mad, 1.0), 4.0 * self.measurement_noise_cm + 3.0)
+                    self.anchor_source = "bootstrap"
+                    self._boot_window = []
+            if self.anchor_center_cm is None:
+                # still waiting for a stable scene: honest uncertainty
+                event = self._set_state(ts, "uncertain", "waiting for a stable scene to bootstrap the seated anchor")
+                return {
+                    "state": "uncertain", "state_label": "不确定", "confidence": 0.3,
+                    "score": round(self.focus_level, 1), "focus_score": round(self.focus_level, 1),
+                    "presence_belief": 0.2, "presence_confirmed": False,
+                    "presence_candidate_seconds": 0.0, "away_candidate_seconds": 0.0, "close_seconds": 0.0,
+                    "mount_mode": "desktop", "anchor_center_cm": None, "anchor_halfwidth_cm": None,
+                    "anchor_source": None, "seat_baseline_cm": None, "posture_deviation_cm": None,
+                    "disturbance_active": False, "strain_seconds": 0.0, "strain_active": False,
+                    "sedentary_seconds": round(self.seated_bout_seconds, 1), "sedentary_alert": False,
+                    "risk_score": round(100.0 - self.focus_level, 1), "intervention": "none", "event": event,
+                }
+
+        center = self.anchor_center_cm
+        halfwidth = self.anchor_halfwidth_cm
+        dev = (float(distance) - center) if (distance is not None and center is not None) else None
+        if dev is not None:
+            self.posture_deviation_cm = dev
+            if self.seat_baseline_cm is None:
+                self.seat_baseline_cm = center
+            else:
+                self.seat_baseline_cm = center
+        else:
+            self.posture_deviation_cm = None
+
+        far_threshold = center + max(halfwidth * float(cfg["desk_far_factor"]), float(cfg["desk_far_margin_min_cm"])) if center is not None else 1e9
+
+        # evidence classification
+        in_band = dev is not None and abs(dev) <= halfwidth
+        far_reading = distance is not None and float(distance) > far_threshold
+        invalid = distance is None
+        near_outlier = dev is not None and dev < -halfwidth  # something very close: occlusion/hunch, never absence
+
+        seated_confirm = float(cfg["desk_seated_confirm_seconds"])
+        away_confirm = float(cfg["desk_away_confirm_seconds"])
+
+        if in_band:
+            self.seated_evidence_seconds = min(seated_confirm + 2.0, self.seated_evidence_seconds + dt)
+            self.away_evidence_seconds = max(0.0, self.away_evidence_seconds - dt * 2.5)
+        elif near_outlier:
+            # something physically close — hand, hunched chest, object. It is
+            # real occupancy evidence (weaker: ambiguous who/what) and never
+            # absence evidence.
+            self.seated_evidence_seconds = min(seated_confirm + 2.0, self.seated_evidence_seconds + dt * 0.7)
+            self.away_evidence_seconds = max(0.0, self.away_evidence_seconds - dt * 1.0)
+        elif far_reading:
+            self.away_evidence_seconds = min(away_confirm + 2.0, self.away_evidence_seconds + dt)
+            self.seated_evidence_seconds = max(0.0, self.seated_evidence_seconds - dt * 1.2)
+        elif invalid:
+            # invalid echo is weak away evidence at half rate — in desktop
+            # geometry it can mean an extremely close hand or an empty beam
+            self.away_evidence_seconds = min(away_confirm + 2.0, self.away_evidence_seconds + dt * 0.5)
+            self.seated_evidence_seconds = max(0.0, self.seated_evidence_seconds - dt * 0.4)
+        else:
+            # mid-zone redundancy: hold both clocks, slow decay only
+            self.seated_evidence_seconds = max(0.0, self.seated_evidence_seconds - dt * 0.3)
+            self.away_evidence_seconds = max(0.0, self.away_evidence_seconds - dt * 0.3)
+
+        if not self.seated_confirmed and self.seated_evidence_seconds >= seated_confirm:
+            self.seated_confirmed = True
+        if self.seated_confirmed and self.away_evidence_seconds >= away_confirm:
+            self.seated_confirmed = False
+        # from cold start away can also be established, but slowly
+        away_confirmed = self.away_evidence_seconds >= away_confirm
+
+        # sitting bout: continuous seated occupancy accumulates; confirmed
+        # absence resets. Movement inside the bout does not reset it — that is
+        # exactly what bout-based sedentary research measures.
+        if self.seated_confirmed:
+            self.seated_bout_seconds += dt
+        elif away_confirmed:
+            self.seated_bout_seconds = 0.0
+        self.sedentary_seconds = self.seated_bout_seconds
+
+        # disturbance model: discrete events, not sustained positions. The
+        # event channel is deliberately independent of the smoothing tracker —
+        # raw frame-to-frame jumps catch occlusions and slaps that the Kalman
+        # gate correctly rejects from the state estimate. Resting sustained
+        # in the mid-zone is a neutral valid working posture, never drained.
+        raw_now = base.get("raw_distance")
+        raw_prev = getattr(self, "_prev_raw_distance", None)
+        raw_delta = abs(raw_now - raw_prev) if (raw_now is not None and raw_prev is not None) else 0.0
+        self._prev_raw_distance = raw_now
+        spike = raw_delta >= float(cfg["focus_spike_innovation_cm"])
+        was_in_band = getattr(self, "_prev_in_band", None)
+        band_crossing = was_in_band is not None and was_in_band != in_band and dev is not None
+        self._prev_in_band = in_band if dev is not None else was_in_band
+        event_hit = spike or (band_crossing and self.seated_confirmed)
+        if event_hit:
+            self.disturbance_seconds = min(2.5, self.disturbance_seconds + 1.2)
+        else:
+            self.disturbance_seconds = max(0.0, self.disturbance_seconds - dt * 1.2)
+        self.disturbance_active = self.disturbance_seconds > 0.5
+
+        # focus integrator: charges only during stable in-band seated work,
+        # holds in neutral mid-zone, takes discrete hits on disturbance
+        # events, decays gently while away is confirmed
+        if self.seated_confirmed and in_band and not self.disturbance_active:
+            self.focus_level += float(cfg["focus_charge_per_s"]) * dt
+        if event_hit and self.seated_confirmed:
+            self.focus_level -= float(cfg["focus_disturb_drop"])
+        if self.disturbance_active:
+            self.focus_level -= float(cfg["focus_disturb_discharge_per_s"]) * dt * 0.5
+        if away_confirmed:
+            self.focus_level -= float(cfg["focus_away_decay_per_s"]) * dt
+        self.focus_level = _clamp(self.focus_level, 5.0, 97.0)
+        focus_score = self.focus_level
+
+        # state selection
+        valid_ratio = float(base["valid_ratio_10s"])
+        mount_warning = self.mount_delta_deg >= float(cfg["mount_warn_deg"])
+        f10 = base["features_10s"]
+        active_motion = f10["rms_delta"] >= float(cfg["active_rms_cm"]) or f10["range"] >= 4.0
+
+        if mount_warning:
+            next_state = "mount_check"
+            reason = "attachment attitude changed beyond configured tolerance"
+        elif valid_ratio < float(cfg["desk_uncertain_valid_ratio"]) and not away_confirmed:
+            next_state = "uncertain"
+            reason = "valid echo ratio too low for trustworthy occupancy inference"
+        elif away_confirmed and not self.seated_confirmed:
+            next_state = "away"
+            reason = "sustained far or absent echo beyond redundancy dwell"
+        elif not self.seated_confirmed:
+            next_state = "uncertain"
+            reason = "occupancy evidence still accumulating within redundancy window"
+        elif self.disturbance_active:
+            next_state = "disturbed"
+            reason = "disturbance events inside a seated bout"
+        elif active_motion:
+            next_state = "active_focus"
+            reason = "seated in-band with active micro-movement"
+        else:
+            next_state = "present"
+            reason = "seated in-band, stable"
+
+        event = self._set_state(ts, next_state, reason)
+
+        confidence = 0.55
+        if next_state in {"present", "active_focus"}:
+            confidence = _clamp(0.6 + min(0.3, self.seated_evidence_seconds * 0.05), 0.0, 0.95)
+        elif next_state == "away":
+            confidence = _clamp(0.55 + min(0.35, self.away_evidence_seconds * 0.03), 0.0, 0.95)
+        elif next_state == "disturbed":
+            confidence = 0.5
+        if valid_ratio < 0.45:
+            confidence *= 0.7
+
+        presence_like = self.seated_confirmed or next_state in {"present", "active_focus", "disturbed"}
+        self.presence_confirmed = self.seated_confirmed
+        self.presence_belief = 0.85 if self.seated_confirmed else max(0.1, 0.5 - self.away_evidence_seconds * 0.05)
+
+        intervention = "none"
+        if next_state == "sedentary":
+            intervention = "micro_break_prompt"
+        elif next_state == "mount_check":
+            intervention = "mount_self_check"
+        if self.seated_bout_seconds >= float(cfg["sedentary_seconds"]) and next_state in {"present", "active_focus", "disturbed"}:
+            intervention = "micro_break_prompt"
+
+        sedentary_alert = self.seated_bout_seconds >= float(cfg["sedentary_seconds"])
+        return {
+            "state": next_state,
+            "state_label": {
+                "away": "离开", "present": "在座", "active_focus": "活跃专注", "disturbed": "扰动",
+                "mount_check": "安装自检", "uncertain": "不确定", "initializing": "初始化",
+            }.get(next_state, next_state),
+            "confidence": round(confidence, 3),
+            "score": round(focus_score, 1),
+            "focus_score": round(focus_score, 1),
+            "presence_belief": round(self.presence_belief, 3),
+            "presence_confirmed": bool(self.seated_confirmed),
+            "presence_candidate_seconds": round(self.seated_evidence_seconds, 2),
+            "away_candidate_seconds": round(self.away_evidence_seconds, 2),
+            "close_seconds": 0.0,
+            "mount_mode": "desktop",
+            "anchor_center_cm": round(center, 2) if center is not None else None,
+            "anchor_halfwidth_cm": round(halfwidth, 2),
+            "anchor_source": self.anchor_source,
+            "seat_baseline_cm": round(center, 2) if center is not None else None,
+            "posture_deviation_cm": round(dev, 2) if dev is not None else None,
+            "disturbance_active": bool(self.disturbance_active),
+            "strain_seconds": 0.0,
+            "strain_active": False,
+            "sedentary_seconds": round(self.seated_bout_seconds, 1),
+            "sedentary_alert": bool(sedentary_alert),
             "risk_score": round(100.0 - focus_score, 1),
             "intervention": intervention,
             "event": event,

@@ -34,6 +34,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         store: StateStore = self.server.state_store  # type: ignore[attr-defined]
+        if path == "/api/session_report":
+            self._handle_session_report(path)
+            return
         if path == "/api/state":
             self._send_json(store.snapshot())
             return
@@ -55,6 +58,25 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         elif path == "/lab":
             self.path = "/lab.html"
         super().do_GET()
+
+    def _handle_session_report(self, path: str) -> None:
+        try:
+            import time as _time
+            from urllib.parse import urlparse as _urlparse, parse_qs as _parse_qs
+            from .session_report import build_session_report
+            store: StateStore = self.server.state_store  # type: ignore[attr-defined]
+            query = _parse_qs(_urlparse(self.path).query)
+            minutes = float((query.get("minutes") or [60])[0])
+            minutes = max(5.0, min(300.0, minutes))
+            end_ts = _time.time()
+            rows = store.timeline_rows(end_ts - minutes * 60.0 - 5.0)
+            snap = store.snapshot()
+            threshold = float((((snap.get("config_public") or {}).get("scenario") or {}).get("overrides") or {}).get("sedentary_seconds") or 1800.0)
+            report = build_session_report(rows, window_seconds=minutes * 60.0, end_ts=end_ts, sedentary_threshold_seconds=threshold)
+            report["generated_at"] = round(end_ts, 1)
+            self._send_json(report)
+        except Exception as exc:
+            self._send_json({"ok": False, "error": "REPORT_FAILED", "message": str(exc)}, status=500)
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path

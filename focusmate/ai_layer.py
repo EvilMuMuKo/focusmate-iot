@@ -394,7 +394,11 @@ class AiLayer:
         analysis_record = {
             "ts": time.time(),
             "trigger": trigger,
-            "summary": str(decision.get("summary") or "")[:200],
+            "summary": str(decision.get("summary") or decision.get("narrative") or "")[:200],
+            "headline": str(decision.get("headline") or "")[:60],
+            "narrative": str(decision.get("narrative") or "")[:400],
+            "user_action": str(decision.get("user_action") or "")[:80],
+            "mood": str(decision.get("mood") or "calm")[:20],
             "confidence": decision.get("confidence"),
             "abstain": bool(decision.get("abstain")),
             "pattern": str(decision.get("pattern") or "")[:60],
@@ -411,7 +415,7 @@ class AiLayer:
         }
         self.last_analysis = analysis_record
         self._audit(dict(analysis_record, kind="analysis"))
-        self.state.add_event("ai", "AI analysis: %s" % (analysis_record["summary"] or trigger),
+        self.state.add_event("ai", "AI analysis: %s" % (analysis_record.get("headline") or analysis_record["summary"] or trigger),
                              {"trigger": trigger, "pattern": analysis_record["pattern"], "confidence": analysis_record["confidence"]})
         for rejection in rejections:
             self.state.add_event("ai", "AI action rejected: %s" % rejection.get("reason"),

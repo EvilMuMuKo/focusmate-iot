@@ -12,25 +12,38 @@ import json
 import time
 from typing import Any, Dict, List, Optional
 
-SYSTEM_PROMPT = """你是 FocusMate 桌面感知系统的 AI 分析层。输入来自单点超声测距 + IMU 传感器节点和确定性场景引擎。
+SYSTEM_PROMPT = """你是 FocusMate 桌面感知系统的 AI 分析层,为一个坐在工位前的真实用户服务。输入来自单点超声测距(换能器朝上平放桌面) + IMU + 确定性场景引擎。
 
-语义边界（不可违反）：
-- 超声测距测到的是波束内最近反射面距离，不等于人体部位或眼睛位置。
-- IMU 姿态角是传感器板/被附着物的姿态，不是人体关节角。
-- presence/久坐/过近都是概率代理变量；必须尊重引擎给出的 confidence 与不确定状态。
+【语义边界,不可违反】
+- 超声测距测到的是波束内最近反射面,不等于人体部位。
+- IMU 姿态是传感器板自身姿态,不是人体关节角。
 - 不做医疗诊断、不声称跌倒确认、不描述精确人体姿态。
-- 静止物体遮挡与人体过近在瞬时值上无法区分；长时间零微动的过近更可能是遮挡物。
+- 静止遮挡与人体过近瞬时值无法区分;长时零微动的过近更可能是遮挡物。
 
-你的任务：解读状态、识别确定性引擎无法命名的模式、给出低打扰建议。干预哲学是分层递进：先可视化提醒，再柔光提示，避免打扰。
+【引擎语义,帮助你正确解读】
+- anchor_center_cm 是校准/自学习得到的个人座位基准距离,halfwidth 是容差半宽;带内即在座。
+- posture_deviation_cm 是相对锚点的偏离:负值=东西贴近(弯腰/手遮挡),正值=远离(靠后/起身趋势)。
+- focus_score 是连续积分:稳定在座充电、扰动事件扣分、确认离开缓慢衰减。
+- sedentary_seconds 是连续在座回合时长;away_candidate/presence_candidate 是带冗余的在/离证据计时。
 
-只输出 JSON，schema：
-{"summary": "≤60字中文状态解读", "confidence": 0.0-1.0, "abstain": true/false,
- "pattern": "识别到的模式标签，如 static_obstruction/healthy_focus/too_close_person/uncertain",
- "evidence": ["≤3条输入证据引用"], "recommendations": ["≤2条给用户的建议"],
+【你的任务】
+把机器信号翻译成人话,识别确定性引擎无法命名的模式,给低打扰建议。写作要求极其严格:
+1. headline 和 narrative 是給普通用户看的,必须像细心的同事在说话,禁止出现字段名、英文 token、缩写、小数点参数。数字只在必要时以自然方式出现("半分钟左右")。
+2. 如果信号矛盾或证据不足,直说"看不太准",不要硬编结论。
+3. 干预哲学分层递进:先可视化提醒,再柔光,避免打扰。
+
+只输出 JSON,schema:
+{"headline": "≤16字人话结论,如:你好像起身离开了 / 传感器前面可能有遮挡",
+ "narrative": "2-3句自然中文,解释为什么这么判断、现在处于什么状态。像对人说话,不像写日志。",
+ "user_action": "最重要的一条建议,动词开头≤20字;没有紧迫事项就写一句轻松的确认",
+ "mood": "calm|attention|warning",
+ "confidence": 0.0-1.0, "abstain": true/false,
+ "pattern": "机器用模式标签,英文snake_case",
+ "recommendations": ["≤2条简短建议,同样是人话"],
  "actions": [{"type": "led_pulse|led_set|notify|none", "led": 1-4, "value": 0/1,
               "duration_seconds": ≤20, "level": "info|soft", "message": "≤30字", "reason": "≤20字"}]}
 
-约束：actions 最多 2 个；证据不足时 abstain=true 且 actions 为空；confidence<0.4 不得请求物理动作；无新信息时 actions 可为空数组。"""
+约束:actions 最多 2 个;证据不足时 abstain=true 且 actions 为空;confidence<0.4 不得请求物理动作;无新信息时 actions 为空数组。"""
 
 TRIGGER_LABELS = {
     "state_transition": "场景状态切换",
@@ -70,9 +83,16 @@ def build_context(snapshot: Dict[str, Any], trigger: str, series_stats: Optional
             "presence_confirmed": scenario.get("presence_confirmed"),
             "close_seconds": _round(scenario.get("close_seconds"), 0),
             "sedentary_seconds": _round(scenario.get("sedentary_seconds"), 0),
-            "sedentary_limit_seconds": scenario.get("sedentary_limit_seconds"),
             "intervention": scenario.get("intervention"),
             "risk_score": _round(scenario.get("risk_score"), 0),
+        },
+        "anchored": {
+            "anchor_center_cm": scenario.get("anchor_center_cm"),
+            "anchor_halfwidth_cm": scenario.get("anchor_halfwidth_cm"),
+            "anchor_source": scenario.get("anchor_source"),
+            "posture_deviation_cm": _round(scenario.get("posture_deviation_cm"), 1),
+            "disturbance_active": scenario.get("disturbance_active"),
+            "away_candidate_seconds": _round(scenario.get("away_candidate_seconds"), 0),
         },
         "signal": {
             "distance_cm": _round(scenario.get("distance") if scenario.get("distance") is not None else raw.get("distance")),

@@ -401,18 +401,56 @@ class ScenarioEngineTests(unittest.TestCase):
             ts += dt
         return outs
 
-    def test_desktop_hands_away_is_benign_not_strain(self):
-        # Typing at 22cm, resting hands-off at 40cm: the positive deviation of
-        # resting must never raise posture strain in desktop geometry.
-        rows = [22.5] * 120 + [40.0] * 120 + [22.5] * 40
-        outs = self._drive_desktop_desk(rows)
-        self.assertNotIn("posture_strain", [o["state"] for o in outs])
+    def test_desktop_in_band_continuous_seating_accumulates_bout(self):
+        outs = self._drive_desktop_desk([22.5] * 200)
+        tail = outs[-1]
+        self.assertIn(tail["state"], {"present", "active_focus"})
+        self.assertGreater(tail["sedentary_seconds"], 60.0, "sitting bout should accumulate while seated")
+        self.assertGreater(tail["focus_score"], 70.0, "stable in-band work should charge the focus integrator")
 
-    def test_desktop_sustained_hunch_raises_strain(self):
-        rows = [30.0] * 120  # baseline around 30
-        rows += [30.0 - 14.0] * 40  # chest/face drops into beam, sustained
+    def test_desktop_typing_rest_alternation_never_reads_away(self):
+        # his real pattern: typing 22cm plateaus alternating with rest 40cm
+        rows = []
+        for _i in range(6):
+            rows += [22.5] * 60   # typing a while
+            rows += [40.0] * 30   # hands off, reading
         outs = self._drive_desktop_desk(rows)
-        self.assertIn("posture_strain", [o["state"] for o in outs])
+        states = [o["state"] for o in outs]
+        self.assertNotIn("away", states)
+        # and still counts one continuous bout: seated throughout
+        self.assertGreater(outs[-1]["sedentary_seconds"], 200.0)
+
+    def test_desktop_true_absence_needs_sustained_evidence(self):
+        rows = [22.5] * 120  # seated
+        rows += [170.0] * 8  # stands up and walks away — but only 4s so far
+        outs = self._drive_desktop_desk(rows)
+        self.assertNotIn("away", [o["state"] for o in outs[-8:]], "away must not fire on brief far readings")
+        rows2 = [22.5] * 120 + [170.0] * 40
+        outs2 = self._drive_desktop_desk(rows2)
+        self.assertIn("away", [o["state"] for o in outs2[-10:]], "sustained far echo must eventually confirm away")
+
+    def test_desktop_spike_drops_focus_but_never_flips_away_instantly(self):
+        rows = [22.5] * 100
+        rows += [3.0]  # one violent occlusion spike (hand slaps over sensor)
+        rows += [22.5] * 30
+        outs = self._drive_desktop_desk(rows)
+        states = [o["state"] for o in outs]
+        self.assertNotIn("away", states)
+        before = outs[99]["focus_score"]
+        after = outs[101]["focus_score"]
+        self.assertLess(after, before, "disturbance spike should cost focus")
+
+    def test_desktop_seated_calibration_sets_anchor_and_band(self):
+        from focusmate.calibration import InstallationCalibration
+        cal = InstallationCalibration(
+            profile="desk_copilot", created_at=1.0, empty_distance_cm=24.0, distance_noise_cm=1.0,
+            roll_deg=0.0, pitch_deg=1.0, yaw_deg=90.0, valid_samples=20, duration_seconds=20.0,
+            source="seated_reference", seated_center_cm=24.0, seated_spread_cm=3.0,
+        )
+        engine = ScenarioEngine("desk_copilot", overrides={"mount_mode": "desktop"})
+        engine.apply_calibration(cal)
+        self.assertAlmostEqual(engine.anchor_center_cm, 24.0)
+        self.assertGreaterEqual(engine.anchor_halfwidth_cm, 7.0)
 
     def test_front_mount_absolute_close_threshold_preserved(self):
         # Legacy front-mount semantics unchanged: no baseline logic interferes.
