@@ -194,6 +194,7 @@ function presenceCoherence(snap) {
 
 let prevInnovation = 0;
 const debugLean = (() => { const v = new URLSearchParams(location.search).get("lean"); return v === null ? null : Number(v) * 26; })();
+const debugHands = (() => { const v = new URLSearchParams(location.search).get("hands"); return v === null ? null : Number(v); })();
 function driveScene(snap) {
   if (!scene) return;
   const sc = snap.scenario || {};
@@ -279,9 +280,99 @@ function renderAiStrip(snapshot) {
   const ai = snapshot.ai || {};
   const line = $("ai-line");
   const last = ai.last_analysis;
-  if (!last || !last.summary) { line.classList.add("hidden"); return; }
+  const heroText = last && (last.headline || last.summary);
+  if (!heroText) { line.classList.add("hidden"); return; }
   line.classList.remove("hidden");
-  $("ai-line-text").textContent = last.summary;
+  line.dataset.mood = last.mood || "calm";
+  $("ai-line-text").textContent = heroText;
+}
+
+/* ---------------- homepage calibration bar ---------------- */
+let calibPrevStatus = null;
+let calibDoneTimer = null;
+
+function renderCalibBar(snapshot) {
+  const bar = $("calib-bar");
+  if (!bar) return;
+  if (snapshot.demo) { bar.style.display = "none"; return; }
+  bar.style.display = "";
+  const calib = snapshot.calibration || {};
+  const scenario = snapshot.scenario || {};
+  const idle = $("calib-idle"), prog = $("calib-progress"), done = $("calib-done");
+  const status = calib.status || "not_calibrated";
+
+  // capture in progress: progress = samples / expected (1 Hz × duration)
+  if (status === "capturing" && calib.capture) {
+    idle.classList.add("hidden");
+    done.classList.add("hidden");
+    prog.classList.remove("hidden");
+    const dur = Number(calib.capture.duration_seconds) || 20;
+    const count = Number(calib.capture.sample_count) || 0;
+    const pct = Math.min(99, Math.round((count / dur) * 100));
+    $("calib-fill").style.width = pct + "%";
+    $("calib-count").textContent = pct + "%";
+    $("calib-progress-label").textContent = `采集基准中 · ${count}/${dur} · 保持自然办公`;
+    calibPrevStatus = "capturing";
+    return;
+  }
+
+  // capture just finished → flash done
+  if (calibPrevStatus === "capturing" && status === "loaded") {
+    prog.classList.add("hidden");
+    idle.classList.add("hidden");
+    done.classList.remove("hidden");
+    const anchor = scenario.anchor_center_cm != null ? Math.round(scenario.anchor_center_cm) : null;
+    $("calib-done-text").textContent = anchor != null ? `校准完成 · 基准锚点 ${anchor}cm` : "校准完成";
+    if (calibDoneTimer) clearTimeout(calibDoneTimer);
+    calibDoneTimer = setTimeout(() => {
+      done.classList.add("hidden");
+      idle.classList.remove("hidden");
+    }, 7000);
+    calibPrevStatus = "loaded";
+    return;
+  }
+
+  // failure: honest feedback in the done slot, then back to idle
+  if (status === "failed") {
+    prog.classList.add("hidden");
+    idle.classList.add("hidden");
+    done.classList.remove("hidden");
+    const err = String(calib.error || "校准失败");
+    const cn = err.includes("invalid echoes") ? "采集期间波束多半为空——校准期间请保持自然在座" :
+               err.includes("too unstable") ? "采集期间移动过大或曾离开——请保持在座重试" : "校准失败,请重试";
+    $("calib-done-text").textContent = cn;
+    const dot = document.querySelector(".calib-done-dot");
+    if (dot) dot.style.background = "#f59e0b";
+    if (calibDoneTimer) clearTimeout(calibDoneTimer);
+    calibDoneTimer = setTimeout(() => {
+      done.classList.add("hidden");
+      idle.classList.remove("hidden");
+      if (dot) dot.style.background = "";
+    }, 7000);
+    calibPrevStatus = "failed";
+    return;
+  }
+
+  // idle state: copy depends on calibration quality
+  prog.classList.add("hidden");
+  if (done.classList.contains("hidden")) idle.classList.remove("hidden");
+  const hint = $("calib-hint");
+  const anchorSrc = scenario.anchor_source;
+  if (status === "loaded" && calib.source === "seated_reference") {
+    const anchor = scenario.anchor_center_cm != null ? Math.round(scenario.anchor_center_cm) : (calib.empty_distance_cm != null ? Math.round(calib.empty_distance_cm) : "--");
+    hint.textContent = `基准 ${anchor}cm 已校准`;
+    hint.classList.add("calib-ok");
+    $("calib-start").textContent = "重新校准";
+  } else if (anchorSrc === "bootstrap") {
+    hint.textContent = "基准为临时自学习 · 建议校准";
+    hint.classList.remove("calib-ok");
+    $("calib-start").textContent = "校准座位基准";
+  } else {
+    hint.textContent = "基准未校准";
+    hint.classList.remove("calib-ok");
+    $("calib-start").textContent = "校准座位基准";
+  }
+  calibPrevStatus = status;
 }
 
 function renderDebug(snapshot) {
@@ -327,7 +418,16 @@ function renderDebug(snapshot) {
     } else {
       $("ai-empty").classList.add("hidden");
       $("ai-body").classList.remove("hidden");
-      $("ai-summary").textContent = last.summary || "--";
+      const mood = last.mood || "calm";
+      $("ai-body").dataset.mood = mood;
+      $("ai-headline").textContent = last.headline || last.summary || "--";
+      $("ai-narrative").textContent = last.narrative || (last.headline ? "" : (last.summary || ""));
+      $("ai-narrative").classList.toggle("hidden", !last.narrative && !!last.headline);
+      const ua = $("ai-useraction");
+      if (last.user_action) { ua.textContent = "→ " + last.user_action; ua.classList.remove("hidden"); }
+      else ua.classList.add("hidden");
+      const legacy = $("ai-summary");
+      if (legacy) legacy.remove();
       $("ai-pattern").textContent = last.pattern || "--";
       $("ai-confidence").textContent = last.confidence != null ? `${Math.round(last.confidence * 100)}%${last.abstain ? " · 弃权" : ""}` : "--";
       $("ai-trigger").textContent = `${TRIGGER_LABELS[last.trigger] || last.trigger || "--"} · ${last.ts ? timeLabel(last.ts) : ""}`;
@@ -413,6 +513,7 @@ function render(snapshot) {
   renderVerdict(snapshot);
   renderMetrics(snapshot);
   renderAiStrip(snapshot);
+  renderCalibBar(snapshot);
   renderDebug(snapshot);
   drawChart(snapshot.series || []);
   driveScene(snapshot);
@@ -470,6 +571,29 @@ function bindControls() {
     const ok = window.confirm("将进行 8 秒空场景校准。请确认超声视野内没有人体或目标物体，且传感器安装位置已经固定。继续？");
     if (!ok) return;
     await sendControl($("calibrate-button"), { action: "start_calibration", duration_seconds: 8 }, "已开始 8 秒空场景校准");
+  });
+  $("seated-calibrate-button").addEventListener("click", async () => {
+    const ok = window.confirm("将进行 20 秒在座基准校准。请保持自然办公姿态（打字/阅读都算），系统会把这段时间的距离分布学为你的个人基准带。继续？");
+    if (!ok) return;
+    await sendControl($("seated-calibrate-button"), { action: "start_seated_calibration", duration_seconds: 20 }, "已开始 20 秒在座基准校准——请自然办公");
+  });
+  const calibStartHome = $("calib-start");
+  if (calibStartHome) calibStartHome.addEventListener("click", async () => {
+    const ok = window.confirm("将进行 20 秒在座基准校准。保持自然办公姿态（打字/阅读都算），系统会学习你的个人基准带。继续？");
+    if (!ok) return;
+    calibStartHome.disabled = true;
+    try {
+      const resp = await fetch("/api/control", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "start_seated_calibration", duration_seconds: 20 }),
+      });
+      const payload = await resp.json();
+      if (!payload.ok) throw new Error(payload.message || "failed");
+    } catch (err) {
+      alert("校准启动失败：" + (err && err.message ? err.message : err));
+    } finally {
+      setTimeout(() => { calibStartHome.disabled = false; }, 2000);
+    }
   });
   $("preview-button").addEventListener("click", async () => {
     const button = $("preview-button");
@@ -554,3 +678,118 @@ async function boot() {
   requestAnimationFrame(frame);
 }
 boot();
+
+/* ================= session report panel ================= */
+(() => {
+  const panel = document.getElementById("report-panel");
+  if (!panel) return;
+  let minutes = 30;
+  document.getElementById("report-toggle").addEventListener("click", () => panel.classList.toggle("open"));
+  document.getElementById("report-close").addEventListener("click", () => panel.classList.remove("open"));
+  document.querySelectorAll(".range-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".range-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      minutes = Number(btn.dataset.minutes) || 30;
+    });
+  });
+
+  const STATE_COLORS = {
+    active_focus: "#34d399", present: "#4ade80", disturbed: "#f59e0b",
+    away: "#64748b", uncertain: "#94a3b8", mount_check: "#ef4444", initializing: "#475569",
+  };
+
+  function fmtDur(sec) {
+    sec = Math.round(sec);
+    if (sec < 60) return sec + "秒";
+    const m = Math.floor(sec / 60), s = sec % 60;
+    if (m < 60) return s ? `${m}分${s}秒` : `${m}分钟`;
+    const h = Math.floor(m / 60);
+    return `${h}小时${m % 60 ? (m % 60) + "分" : ""}`;
+  }
+  function fmtClock(ts) {
+    const d = new Date(ts * 1000);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function drawCurve(curve) {
+    const canvas = document.getElementById("report-curve");
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width, H = canvas.height, pad = 8;
+    ctx.clearRect(0, 0, W, H);
+    if (!curve || curve.length < 2) return;
+    const t0 = curve[0].ts, t1 = curve[curve.length - 1].ts, span = Math.max(1, t1 - t0);
+    const x = (ts) => pad + ((ts - t0) / span) * (W - pad * 2);
+    const y = (f) => H - pad - ((f == null ? 0 : f) / 100) * (H - pad * 2);
+    ctx.strokeStyle = "rgba(255,255,255,.09)";
+    ctx.lineWidth = 1;
+    for (const frac of [0.25, 0.5, 0.75]) {
+      ctx.beginPath(); ctx.moveTo(pad, H * frac); ctx.lineTo(W - pad, H * frac); ctx.stroke();
+    }
+    // state-colored segments
+    for (let i = 1; i < curve.length; i++) {
+      const a = curve[i - 1], b = curve[i];
+      if (a.focus == null || b.focus == null) continue;
+      ctx.strokeStyle = STATE_COLORS[b.state] || "#38bdf8";
+      ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.moveTo(x(a.ts), y(a.focus)); ctx.lineTo(x(b.ts), y(b.focus)); ctx.stroke();
+    }
+    ctx.fillStyle = "rgba(220,228,240,.5)";
+    ctx.font = "10px ui-monospace, monospace";
+    ctx.fillText(fmtClock(t0), pad, H - 1);
+    const endLabel = fmtClock(t1);
+    ctx.fillText(endLabel, W - pad - ctx.measureText(endLabel).width, H - 1);
+  }
+
+  document.getElementById("report-generate").addEventListener("click", async () => {
+    const genBtn = document.getElementById("report-generate");
+    const empty = document.getElementById("report-empty");
+    const body = document.getElementById("report-body");
+    genBtn.disabled = true;
+    genBtn.textContent = "聚合中…";
+    try {
+      const res = await fetch(`/api/session_report?minutes=${minutes}`, { cache: "no-store" });
+      const rep = await res.json();
+      if (!rep.ok) throw new Error(rep.message || rep.error || "no data");
+      empty.classList.add("hidden");
+      body.classList.remove("hidden");
+
+      const occ = rep.occupancy || {}, focus = rep.focus || {}, sed = rep.sedentary || {}, dis = rep.disturbances || {};
+      const cards = [
+        { v: Math.round((occ.seated_ratio || 0) * 100) + "%", l: "在座占比", s: `离开 ${Math.round((occ.away_ratio || 0) * 100)}%` },
+        { v: focus.mean != null ? Math.round(focus.mean) : "--", l: "平均专注", s: focus.min != null ? `最低 ${Math.round(focus.min)} · 最高 ${Math.round(focus.max)}` : "" },
+        { v: fmtDur(rep.longest_focus_streak_seconds || 0), l: "最长稳定专注", s: "连续专注≥70" },
+        { v: String(dis.count || 0), l: "扰动事件", s: `${dis.per_hour || 0} 次/小时` },
+        { v: fmtDur(sed.longest_bout_seconds || 0), l: "最长久坐回合", s: sed.over_threshold_count ? `${sed.over_threshold_count} 次超阈值` : "均未超阈值" },
+        { v: String(sed.bout_count || 0), l: "久坐回合数", s: `阈值 ${Math.round((sed.threshold_seconds || 1800) / 60)} 分钟` },
+        { v: Math.round((rep.coverage || 0) * 100) + "%", l: "数据覆盖率", s: `${rep.samples} 样本 · ${rep.gap_count || 0} 处断流`, wide: true },
+      ];
+      document.getElementById("report-cards").innerHTML = cards.map((c) =>
+        `<div class="rcard${c.wide ? " wide" : ""}"><div class="rv">${c.v}</div><div class="rl">${c.l}</div><div class="rs">${c.s || ""}</div></div>`
+      ).join("");
+
+      drawCurve(rep.focus_curve || []);
+
+      const bouts = (sed.bouts || []).slice(-8);
+      const maxDur = Math.max(60, ...bouts.map((b) => b.duration));
+      document.getElementById("report-bouts").innerHTML = bouts.length
+        ? bouts.map((b) => {
+            const over = b.duration >= (sed.threshold_seconds || 1800);
+            const w = Math.max(4, (b.duration / maxDur) * 180);
+            return `<div class="bout-row"><span class="bout-label">${fmtClock(b.start)}–${fmtClock(b.end)}</span><span class="bout-bar${over ? " over" : ""}" style="width:${w}px"></span><span class="bout-label">${fmtDur(b.duration)}</span>${over ? '<span class="bout-flag">超阈值</span>' : ""}</div>`;
+          }).join("")
+        : '<div class="bout-row" style="color:rgba(220,228,240,.4)">窗口内无完整久坐回合</div>';
+
+      const w = rep.window || {};
+      document.getElementById("report-meta").textContent =
+        `窗口 ${fmtClock(w.start || 0)}–${fmtClock(w.end || 0)} · 实际跨度 ${fmtDur(w.actual_span_seconds || 0)} · 锚点 ${rep.anchor_cm != null ? rep.anchor_cm + "cm" : "未建立"} · 生成于 ${fmtClock(rep.generated_at || 0)}`;
+    } catch (err) {
+      empty.classList.remove("hidden");
+      body.classList.add("hidden");
+      empty.textContent = "报告生成失败：" + (err && err.message ? err.message : err) + "——时段内可能还没有足够的采集数据。";
+    } finally {
+      genBtn.disabled = false;
+      genBtn.textContent = "生成";
+    }
+  });
+})();

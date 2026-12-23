@@ -33,6 +33,7 @@
         <span class="pill" id="pill-sensor"><i></i>传感器</span>
         <span class="pill" id="pill-cloud"><i></i>云端</span>
         <a class="pill pill-link" id="lab-link" href="/lab">Scenario Lab</a>
+        <button class="pill pill-link report-open" id="report-toggle" aria-label="时段报告">时段报告</button>
         <button class="gear" id="debug-toggle" aria-label="后台调试">⚙</button>
       </div>
     </header>
@@ -46,6 +47,17 @@
         <span class="confidence-text" id="confidence-text">置信度 --</span>
       </div>
       <div class="ai-line hidden" id="ai-line"><span class="ai-chip">AI</span><span id="ai-line-text"></span></div>
+      <div class="calib-bar" id="calib-bar">
+        <div class="calib-idle" id="calib-idle">
+          <span class="calib-hint" id="calib-hint">基准未校准</span>
+          <button class="calib-start" id="calib-start">校准座位基准</button>
+        </div>
+        <div class="calib-progress hidden" id="calib-progress">
+          <div class="calib-progress-info"><span id="calib-progress-label">采集基准中 · 保持自然办公</span><span class="calib-count" id="calib-count">0%</span></div>
+          <div class="calib-track"><div class="calib-fill" id="calib-fill"></div></div>
+        </div>
+        <div class="calib-done hidden" id="calib-done"><span class="calib-done-dot"></span><span id="calib-done-text">校准完成</span></div>
+      </div>
     </section>
 
     <aside class="metrics-hud">
@@ -61,6 +73,31 @@
       <button class="sc-tab" data-sc="room">RoomPulse</button>
     </footer>
 
+  <!-- session report panel -->
+  <div class="report-panel" id="report-panel">
+    <div class="rp-head">
+      <h2>时段报告</h2>
+      <button class="drawer-close" id="report-close" aria-label="关闭">×</button>
+    </div>
+    <div class="report-controls">
+      <button class="range-btn active" data-minutes="30">30分钟</button>
+      <button class="range-btn" data-minutes="60">1小时</button>
+      <button class="range-btn" data-minutes="120">2小时</button>
+      <button class="report-generate" id="report-generate">生成</button>
+    </div>
+    <div class="rp-scroll">
+      <div class="report-empty" id="report-empty">聚合在座时长、专注积分、扰动事件与久坐回合。选择时段后点生成。</div>
+      <div class="report-body hidden" id="report-body">
+        <div class="report-cards" id="report-cards"></div>
+        <div class="report-curve-wrap">
+          <div class="report-curve-label">专注曲线 · 状态着色</div>
+          <canvas id="report-curve" width="640" height="150"></canvas>
+        </div>
+        <div class="report-curve-label" style="margin:14px 0 6px">久坐回合</div>
+        <div class="report-bouts" id="report-bouts"></div>
+        <div class="report-meta" id="report-meta"></div>
+      </div>
+    </div>
   </div>
 
   <!-- debug drawer -->
@@ -73,6 +110,7 @@
       <h3>控制</h3>
       <div class="control-grid">
         <button id="calibrate-button" class="ctl">空场景校准</button>
+        <button id="seated-calibrate-button" class="ctl accent">在座基准校准</button>
         <button id="beep-button" class="ctl">蜂鸣器反馈测试</button>
         <button id="music-button" class="ctl warn">硬件警告音</button>
         <button id="preview-button" class="ctl">试听音乐预览</button>
@@ -99,15 +137,17 @@
         <div class="ai-head"><span class="pill" id="ai-status-pill">--</span><span class="ai-budget" id="ai-budget"></span></div>
         <div class="ai-empty" id="ai-empty">尚未产生分析。状态切换或手动触发后，DeepSeek 的语义判断显示在这里。</div>
         <div class="ai-body hidden" id="ai-body">
-          <p class="ai-summary" id="ai-summary"></p>
+          <div class="ai-headline" id="ai-headline"></div>
+          <p class="ai-narrative" id="ai-narrative"></p>
+          <div class="ai-useraction hidden" id="ai-useraction"></div>
+          <ul class="ai-reco" id="ai-recommendations"></ul>
+          <div class="ai-actions" id="ai-actions"></div>
           <div class="ai-meta">
             <span>模式 <b id="ai-pattern">--</b></span>
             <span>置信度 <b id="ai-confidence">--</b></span>
             <span>触发 <b id="ai-trigger">--</b></span>
-            <span>耗时/成本 <b id="ai-cost">--</b></span>
+            <span>成本 <b id="ai-cost">--</b></span>
           </div>
-          <ul class="ai-reco" id="ai-recommendations"></ul>
-          <div class="ai-actions" id="ai-actions"></div>
         </div>
         <button class="ctl" id="ai-analyze-button">立即分析</button>
       </div>
