@@ -45,3 +45,18 @@
 - 未验证多人体/多人同时进入超声视野的场景。
 - 未实现真正多音高蜂鸣；需要固件暴露频率控制接口或更换/重刷蜂鸣器驱动。
 - 千本樱风格警告音只包含短动机 excerpt；完整歌曲涉及版权，不放入公开仓库。
+
+## AI 分析层（DeepSeek 后端闭环）
+
+- [x] 单元测试 17 项 PASS（决策校验白名单/弃权语义/置信度门槛/预算帽/错误退避/脉冲恢复）
+- [x] 蜂鸣器类型不在动作白名单，`beep`/`play_music` 一律 `type_not_whitelisted` 拒绝 PASS（单元测试）
+- [x] DeepSeek 真实 API 端到端：状态切换自然触发 → 分析 → 审计落盘 PASS
+- [x] 手动触发完整闭环：analysis → guardrail → `led_pulse led1` 真实执行 6s → 自动熄灭恢复（led_mask 归零）PASS
+- [x] 语义增量验证：模型从零微动证据识别 `static_obstruction` 并对引擎过近判定提出异议 PASS
+- [x] 证据不足时物理动作被 `engine_evidence_insufficient` 正确拦截 PASS（首轮 uncertain 状态）
+- [x] 预算持久化：累计成本跨重启保留（`ai_budget.local.json`），上限 ¥2.0 自动停飞 PASS
+- [x] 单次调用成本约 ¥0.002（输入约 800 tokens / 输出约 180 tokens）PASS
+- [x] Dashboard AI 面板渲染（布局/状态/预算/建议/执行记录）PASS，浏览器检查零 console 错误
+- [x] Scenario Lab 已部署 GitHub Pages：https://evilmumuko.github.io/focusmate-iot/ PASS（数据文件 200、页面零错误）
+- [ ] 久坐场景的真实长时间 AI 干预验证 NOT RUN（需要真实久坐会话）
+- [ ] heartbeat 周期复查路径 NOT RUN（默认 20 分钟间隔，尚未自然触发）

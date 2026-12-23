@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from . import __version__
+from .ai_layer import AiLayer
 from .analytics import FocusAnalyzer
 from .buzzer_music import BuzzerMusicPlayer, get_pattern, public_patterns
 from .calibration import CalibrationError, load_calibration, save_calibration, summarize_empty_scene
@@ -145,6 +146,7 @@ class FocusMateBridge:
             scenario_profile = "desk_copilot"
             self.scenario_engine = ScenarioEngine(scenario_profile, expected_dt=max(0.2, self.poll_interval_ms / 1000.0))
         self.scenario_profile = scenario_profile
+        self.ai_layer = AiLayer(config.get("ai") or {}, self.state, self.submit_local_control)
         fast_default = 1 if scenario_profile == "roompulse_doorway" else 0
         fast_raw = scenario_cfg.get("fast_distance")
         self.fast_distance_enabled = bool(fast_default if fast_raw is None or str(fast_raw).strip().lower() == "auto" else as_onoff(fast_raw, fast_default))
@@ -282,6 +284,7 @@ class FocusMateBridge:
             "cancel_calibration": ("cancel_calibration", {}),
             "calibration_status": ("calibration_status", {}),
             "reset_occupancy": ("reset_occupancy", {"count": payload.get("count", 0)}),
+            "ai_analyze": ("ai_analyze", {"reason": payload.get("reason", "manual")}),
         }
         if action not in mapping:
             return {"ok": False, "error": "unsupported_action", "supported": sorted(mapping)}
@@ -326,8 +329,19 @@ class FocusMateBridge:
             self.state.set_connection("mqtt", False, "disabled_or_incomplete_config")
             self.state.add_event("warning", "MQTT disabled or incomplete config; running local-only bridge")
 
+        try:
+            self.ai_layer.start()
+            if self.ai_layer.enabled:
+                self.state.add_event("ai", "AI layer started", {"model": self.ai_layer.client.model})
+        except Exception as exc:
+            self.state.add_event("error", "AI layer failed to start", {"error": str(exc)})
+
     def stop(self) -> None:
         self.stop_event.set()
+        try:
+            self.ai_layer.stop()
+        except Exception:
+            pass
         if self.dashboard is not None:
             self.dashboard.stop()
         self.serial.close()
@@ -684,6 +698,11 @@ class FocusMateBridge:
             self.scenario_engine.reset_occupancy(count)
             self.state.add_event("control", "RoomPulse occupancy counter reset", {"count": count, "profile": self.scenario_profile})
             return {"ok": True, "message": "occupancy counter reset to %d" % count, "occupancy_count": count}
+        if method == "ai_analyze":
+            result = self.ai_layer.request_manual(str(params.get("reason") or "manual"))
+            if result.get("ok"):
+                self.state.add_event("ai", "Manual AI analysis requested", {})
+            return result
         if method == "calibration_status":
             return {"ok": True, "calibration": self._calibration_status()}
         if self._apply_led_params(params):

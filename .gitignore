@@ -19,3 +19,7 @@ runtime_state.json
 
 # Real annotated sensing sessions are local human data; do not commit by default.
 annotations/
+
+# AI layer audit trail and budget state (may contain usage metadata)
+ai_audit.jsonl
+ai_budget.local.json

@@ -50,5 +50,23 @@
     "pattern": "senbonzakura_warning",
     "cooldown_seconds": 25,
     "tone_command_enabled": 0
+  },
+  "ai": {
+    "enabled": 0,
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-chat",
+    "api_key": "",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "max_output_tokens": 320,
+    "temperature": 0.2,
+    "min_interval_seconds": 180,
+    "manual_cooldown_seconds": 60,
+    "max_calls_per_hour": 12,
+    "heartbeat_seconds": 1800,
+    "max_cost_cny": 2.0,
+    "input_cost_per_mtok": 2.0,
+    "output_cost_per_mtok": 3.0,
+    "physical_actions_per_hour": 6,
+    "led_cooldown_seconds": 120
   }
 }

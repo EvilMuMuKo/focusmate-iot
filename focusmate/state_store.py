@@ -26,6 +26,7 @@ class StateStore:
             },
             "config_public": {},
             "calibration": {"status": "not_calibrated"},
+            "ai": {"enabled": False, "status": "disabled"},
         }
 
     def set_connection(self, name: str, connected: bool, detail: str = "", **extra: Any) -> None:
@@ -49,6 +50,11 @@ class StateStore:
             safe["mqtt"].pop("password", None)
         with self._lock:
             self._state["config_public"] = safe
+
+    def set_ai(self, ai: Dict[str, Any]) -> None:
+        with self._lock:
+            self._state["ai"] = copy.deepcopy(ai or {})
+            self._state["ai"]["updated_at"] = time.time()
 
     def set_calibration(self, calibration: Dict[str, Any]) -> None:
         with self._lock:
