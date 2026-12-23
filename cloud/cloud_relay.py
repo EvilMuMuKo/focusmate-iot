@@ -270,6 +270,28 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/ingest":
+            # bridge uplink: same JSON shape as devices/telemetry MQTT payload.
+            # this path exists because the bridge's home network filters
+            # non-standard outbound ports — HTTPS on 443 is the only reliable
+            # way out, so telemetry arrives here instead of via the broker.
+            if not self._token_ok():
+                self._json({"ok": False, "error": "unauthorized"}, status=401)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 65536:
+                    raise ValueError("payload too large")
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict) or body.get("distance") is None and not body.get("scenario_state"):
+                    raise ValueError("not a telemetry payload")
+                ingest_telemetry(body)
+                with LOCK:
+                    STATE["connections"]["mqtt"] = {"connected": True, "detail": "https ingest uplink"}
+                self._json({"ok": True, "ts": time.time()})
+            except Exception as exc:
+                self._json({"ok": False, "error": str(exc)[:120]}, status=400)
+            return
         if path == "/api/push/subscribe":
             if not self._token_ok():
                 self._json({"ok": False, "error": "unauthorized"}, status=401)

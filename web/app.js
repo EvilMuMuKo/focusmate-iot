@@ -78,8 +78,8 @@ try {
    nature, and the relay exposes read-only telemetry. That is the honest
    threat model; nothing beyond presence data is at stake. */
 const CLOUD_CONFIG = {
-  baseUrl: "https://relay-124-71-203-159.focusmate.example.com",  // placeholder — replaced at deploy time
-  token: "FM_CLOUD_TOKEN_PLACEHOLDER",
+  baseUrl: "https://124.71.203.159",  // placeholder — replaced at deploy time
+  token: "-R2tUSeUjv8UUeHSwAfiWZyhcKNixw8C",
 };
 
 function isLocalHost() {

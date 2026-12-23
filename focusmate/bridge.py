@@ -28,6 +28,7 @@ from .analytics import FocusAnalyzer
 from .buzzer_music import BuzzerMusicPlayer, get_pattern, public_patterns
 from .calibration import CalibrationError, load_calibration, save_calibration, summarize_empty_scene, summarize_seated_scene
 from .dashboard import DashboardServer
+from .cloud_uplink import CloudUplink
 from .mqtt_gateway import ThingsPanelMqtt
 from .protocol import cmd_beep, cmd_reset, cmd_set_key_state, cmd_set_led, cmd_set_led_all
 from .scenario_engine import ScenarioEngine
@@ -40,7 +41,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "device": {"name": "FocusMate", "expected_uid": "", "platform_device_id": ""},
     "serial": {"port": "auto", "baud": 115200},
     "mqtt": {"host": "", "port": 1883, "username": "", "password": "", "device_number": "", "client_id": "", "keepalive": 30},
-    "cloud": {"thingspanel_base_url": "", "device_config_id": ""},
+    "cloud": {"thingspanel_base_url": "", "device_config_id": "", "relay_url": "", "relay_token": ""},
     "dashboard": {"host": "127.0.0.1", "port": 8787},
     "poll_interval_ms": 1000,
     "report_interval_ms": 2000,
@@ -130,6 +131,12 @@ class FocusMateBridge:
             baud=clamp_int((config.get("serial") or {}).get("baud"), 9600, 921600, 115200),
         )
         self.mqtt = ThingsPanelMqtt(on_command=self._enqueue_mqtt_control, on_log=self._mqtt_log)
+        cloud_cfg = config.get("cloud") or {}
+        relay_url = str(cloud_cfg.get("relay_url") or "").strip()
+        self.uplink: Optional[CloudUplink] = None
+        if relay_url:
+            self.uplink = CloudUplink(relay_url, str(cloud_cfg.get("relay_token") or ""), on_event=lambda level, text: self.state.add_event(level, text))
+            self.uplink.start()
         self.dashboard: Optional[DashboardServer] = None
         self.control_queue: "queue.Queue[ControlRequest]" = queue.Queue()
         self.stop_event = threading.Event()
@@ -192,6 +199,8 @@ class FocusMateBridge:
         if isinstance(cfg.get("mqtt"), dict):
             cfg["mqtt"].pop("username", None)
             cfg["mqtt"].pop("password", None)
+        if isinstance(cfg.get("cloud"), dict):
+            cfg["cloud"].pop("relay_token", None)
         return cfg
 
     def _calibration_status(self) -> Dict[str, Any]:
@@ -830,6 +839,10 @@ class FocusMateBridge:
                     if mqtt_connected:
                         self.mqtt.publish_attributes(self.build_attributes())
 
+                if now >= next_report and self.uplink is not None:
+                    uplink_telemetry = self.build_telemetry()
+                    if uplink_telemetry:
+                        self.uplink.submit(uplink_telemetry)
                 if mqtt_connected and now >= next_report:
                     telemetry = self.build_telemetry()
                     if telemetry:
@@ -837,6 +850,7 @@ class FocusMateBridge:
                     if time.monotonic() - self._last_attr_report > 15.0:
                         self.mqtt.publish_attributes(self.build_attributes())
                         self._last_attr_report = time.monotonic()
+                if now >= next_report:
                     next_report = time.monotonic() + self.report_interval_ms / 1000.0
 
                 # Sleep until the next scheduled frame instead of using a fixed
