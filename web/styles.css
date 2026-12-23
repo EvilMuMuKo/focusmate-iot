@@ -419,3 +419,10 @@ body {
 
 .ai-line[data-mood="stale"]{opacity:.55}
 .ai-line[data-mood="stale"] .ai-chip{background:rgba(148,163,184,.18);color:#cbd5e1}
+
+/* ---------- iOS safe area ---------- */
+.hud-top{padding-top:max(10px, env(safe-area-inset-top))}
+.hud-bottom{padding-bottom:max(10px, env(safe-area-inset-bottom))}
+.drawer,.report-panel{padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+.bell.on,.bell[data-state="on"]{color:#6ee7b7;border-color:rgba(110,231,183,.4)}
+.bell[data-state="denied"]{opacity:.5}

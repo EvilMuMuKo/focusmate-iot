@@ -2,10 +2,17 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
   <title>FocusMate — 感知现场</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2305070d'/%3E%3Cpath d='M32 12 L52 52 L12 52 Z' fill='none' stroke='%2377dfc0' stroke-width='4'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#070c14">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="FocusMate">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <script type="importmap">
   {
     "imports": {
@@ -33,6 +40,7 @@
         <span class="pill" id="pill-sensor"><i></i>传感器</span>
         <span class="pill" id="pill-cloud"><i></i>云端</span>
         <a class="pill pill-link" id="lab-link" href="/lab">Scenario Lab</a>
+        <button class="pill pill-link bell hidden" id="push-toggle" aria-label="通知">通知</button>
         <button class="pill pill-link report-open" id="report-toggle" aria-label="时段报告">时段报告</button>
         <button class="gear" id="debug-toggle" aria-label="后台调试">⚙</button>
       </div>

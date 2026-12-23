@@ -1,0 +1,16 @@
+[Unit]
+Description=FocusMate cloud relay (MQTT -> read-only HTTPS API + web push)
+After=network.target mosquitto.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/focusmate-relay
+ExecStart=/opt/focusmate-relay/venv/bin/python /opt/focusmate-relay/cloud_relay.py --port 8788 --cert /opt/focusmate-relay/certs/fullchain.pem --key /opt/focusmate-relay/certs/privkey.pem
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

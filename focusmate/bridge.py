@@ -567,7 +567,8 @@ class FocusMateBridge:
                 "scenario_intervention": scenario.get("intervention"),
                 "scenario_cp_posterior": scenario.get("cp_probability"),
             })
-            for key in ("presence_belief", "restlessness_index", "postural_activity_index", "backrest_angle_deg", "occupancy_count", "occupancy_confidence", "count_mismatch_count", "occupancy_count_trusted", "vacancy_seconds", "doorway_blocked"):
+            for key in ("presence_belief", "restlessness_index", "postural_activity_index", "backrest_angle_deg", "occupancy_count", "occupancy_confidence", "count_mismatch_count", "occupancy_count_trusted", "vacancy_seconds", "doorway_blocked",
+                        "focus_score", "sedentary_seconds", "sedentary_alert", "anchor_center_cm", "anchor_halfwidth_cm", "anchor_source", "posture_deviation_cm", "disturbance_active", "presence_confirmed", "presence_candidate_seconds", "away_candidate_seconds"):
                 if scenario.get(key) is not None:
                     telemetry["scenario_" + key] = scenario.get(key)
             if scenario.get("energy_mode"):
