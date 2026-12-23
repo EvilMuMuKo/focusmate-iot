@@ -1,0 +1,17 @@
+{
+  "name": "FocusMate",
+  "short_name": "FocusMate",
+  "description": "非视觉桌面 presence copilot——超声感知、久坐与专注洞察",
+  "id": "/focusmate-iot/",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#070c14",
+  "theme_color": "#070c14",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

@@ -1,3 +1,8 @@
+/* service worker registration (PWA shell + push) */
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch((err) => console.warn("sw register failed", err));
+}
+
 /* FocusMate — data pipeline and HUD binding for the presence scene.
    One page, one perceptual world: the desk copilot scenario rendered as
    the sensor's own perceptual field. Desk binds live hardware when the
@@ -66,6 +71,45 @@ try {
 } catch (err) {
   console.error("webgl init failed", err);
   $("webgl-fallback").classList.remove("hidden");
+}
+
+/* ---------------- cloud realtime config ----------------
+   The token gates casual access only — it is visible in this public file by
+   nature, and the relay exposes read-only telemetry. That is the honest
+   threat model; nothing beyond presence data is at stake. */
+const CLOUD_CONFIG = {
+  baseUrl: "https://relay-124-71-203-159.focusmate.example.com",  // placeholder — replaced at deploy time
+  token: "FM_CLOUD_TOKEN_PLACEHOLDER",
+};
+
+function isLocalHost() {
+  const h = location.hostname;
+  return h === "127.0.0.1" || h === "localhost" || h.startsWith("10.") || h.startsWith("192.168.") || h.endsWith(".local");
+}
+
+let runtimeMode = null;  // "local" | "cloud" | "demo"
+
+async function probeCloud() {
+  if (!CLOUD_CONFIG.baseUrl || CLOUD_CONFIG.baseUrl.includes("example.com")) return false;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2600);
+    const resp = await fetch(`${CLOUD_CONFIG.baseUrl}/api/health`, { signal: ctrl.signal, cache: "no-store" });
+    clearTimeout(timer);
+    if (!resp.ok) return false;
+    const health = await resp.json();
+    return !!health.ok;
+  } catch (err) {
+    return false;
+  }
+}
+
+function apiUrl(path) {
+  if (runtimeMode === "cloud") {
+    const sep = path.includes("?") ? "&" : "?";
+    return `${CLOUD_CONFIG.baseUrl}${path}${sep}token=${encodeURIComponent(CLOUD_CONFIG.token)}`;
+  }
+  return path;
 }
 
 /* ---------------- demo playback ---------------- */
@@ -146,7 +190,7 @@ function demoFrame(scenarioKey) {
 /* ---------------- live polling ---------------- */
 async function pollState() {
   try {
-    const response = await fetch("/api/state", { cache: "no-store" });
+    const response = await fetch(apiUrl("/api/state"), { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const snapshot = await response.json();
     fetchFailures = 0;
@@ -167,13 +211,16 @@ let liveSnapshot = null;
 function applyModeLabels() {
   const tag = $("sc-live-tag");
   const mode = $("verdict-mode");
+  const ribbon = $("demo-ribbon");
   if (!tag) return;
   if (currentTab === "desk" && !demoMode) {
     tag.textContent = "LIVE";
-    mode.textContent = "LIVE · DESK COPILOT";
+    mode.textContent = runtimeMode === "cloud" ? "云端实时 · DESK COPILOT" : "LIVE · DESK COPILOT";
+    if (ribbon) ribbon.classList.add("hidden");
   } else {
     tag.textContent = "仿真回放";
     mode.textContent = `仿真回放 · ${currentTab === "desk" ? "DESK COPILOT" : currentTab === "night" ? "NIGHTGUARD" : "ROOMPULSE"}`;
+    if (ribbon) ribbon.classList.remove("hidden");
   }
 }
 
@@ -558,6 +605,12 @@ async function sendControl(button, body, successText) {
   button.disabled = true;
   result.textContent = "发送中…";
   try {
+    if (runtimeMode !== "local") {
+      result.textContent = runtimeMode === "cloud" ? "云端为只读实时通道——控制请用家中电脑打开本地看板" : "控制请求失败（演示模式无后端）";
+      button.disabled = false;
+      window.setTimeout(() => { result.textContent = ""; }, 4200);
+      return;
+    }
     const response = await fetch("/api/control", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -678,12 +731,32 @@ const forceDemo = new URLSearchParams(location.search).has("demo");
 async function boot() {
   bindControls();
   demoClock.t = SCENARIO_OFFSETS.desk;
-  if (isStaticHost || forceDemo) {
+  runtimeMode = isLocalHost() && !isStaticHost ? "local" : null;
+  if (forceDemo) {
     demoMode = true;
     fetchFailures = 99;
     try { await loadDemoData(); } catch (e) { console.error("demo load failed", e); }
     applyModeLabels();
+  } else if (isStaticHost) {
+    // static hosting: cloud realtime if the relay answers, demo replay otherwise
+    const cloudUp = await probeCloud();
+    if (cloudUp) {
+      runtimeMode = "cloud";
+      demoMode = false;
+      fetchFailures = 0;
+      applyModeLabels();
+      pollState();
+      window.setInterval(pollState, 1500);
+      loadDemoData().catch(() => {});
+    } else {
+      runtimeMode = "demo";
+      demoMode = true;
+      fetchFailures = 99;
+      try { await loadDemoData(); } catch (e) { console.error("demo load failed", e); }
+      applyModeLabels();
+    }
   } else {
+    runtimeMode = "local";
     pollState();
     window.setInterval(pollState, 1000);
     // pre-load demo data as fallback
@@ -806,4 +879,90 @@ boot();
       genBtn.textContent = "生成";
     }
   });
+})();
+
+/* ================= web push subscription ================= */
+(() => {
+  const bell = document.getElementById("push-toggle");
+  if (!bell) return;
+
+  function isIosPwa() {
+    return window.navigator.standalone === true ||
+      (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+  }
+  function isIos() {
+    return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  }
+  function pushSupported() {
+    return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  }
+
+  function refreshBell() {
+    if (runtimeMode !== "cloud") { bell.classList.add("hidden"); return; }
+    bell.classList.remove("hidden");
+    if (!pushSupported()) { bell.textContent = "通知不可用"; bell.dataset.state = "unsupported"; return; }
+    if (Notification.permission === "granted") { bell.textContent = "通知已开"; bell.dataset.state = "on"; }
+    else if (Notification.permission === "denied") { bell.textContent = "通知被禁"; bell.dataset.state = "denied"; }
+    else { bell.textContent = "开启通知"; bell.dataset.state = "off"; }
+  }
+
+  function urlB64ToUint8Array(base64String) {
+    const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+    const rawData = atob(base64);
+    const outputArray = new Uint8Array(rawData.length);
+    for (let i = 0; i < rawData.length; ++i) outputArray[i] = rawData.charCodeAt(i);
+    return outputArray;
+  }
+
+  bell.addEventListener("click", async () => {
+    if (runtimeMode !== "cloud" || !pushSupported()) return;
+    if (isIos() && !isIosPwa()) {
+      alert("iPhone 上需要先把本页添加到主屏幕(分享 → 添加到主屏幕),再从主屏幕图标打开,才能开启通知——这是 iOS 对网页通知的硬性要求。");
+      return;
+    }
+    if (Notification.permission === "denied") {
+      alert("通知权限被系统拒绝过——需要在系统设置里为这个网页应用重新开启。");
+      return;
+    }
+    if (Notification.permission === "granted") {
+      alert("通知已经开启。久坐超时、离开后被重新检测到时,会收到提醒。");
+      return;
+    }
+    bell.disabled = true;
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted") { refreshBell(); return; }
+      const keyResp = await fetch(`${CLOUD_CONFIG.baseUrl}/api/push/vapid-key`, { cache: "no-store" });
+      const keyPayload = await keyResp.json();
+      if (!keyPayload.public_key) throw new Error("云端 push 未就绪");
+      const registration = await navigator.serviceWorker.ready;
+      const subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlB64ToUint8Array(keyPayload.public_key),
+      });
+      const resp = await fetch(`${CLOUD_CONFIG.baseUrl}/api/push/subscribe?token=${encodeURIComponent(CLOUD_CONFIG.token)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subscription: subscription.toJSON() }),
+      });
+      const payload = await resp.json();
+      if (!payload.ok) throw new Error(payload.error || "登记失败");
+      bell.textContent = "通知已开";
+      bell.dataset.state = "on";
+    } catch (err) {
+      alert("开启通知失败:" + (err && err.message ? err.message : err));
+    } finally {
+      bell.disabled = false;
+      refreshBell();
+    }
+  });
+
+  // refresh visibility whenever mode resolves; poll lazily
+  const timer = setInterval(() => {
+    refreshBell();
+    if (!bell.classList.contains("hidden") || runtimeMode) clearInterval(timer);
+  }, 1200);
+  window.addEventListener("load", () => setTimeout(refreshBell, 2500));
 })();
