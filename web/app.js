@@ -294,6 +294,8 @@ let calibDoneTimer = null;
 function renderCalibBar(snapshot) {
   const bar = $("calib-bar");
   if (!bar) return;
+  if (snapshot.demo) { bar.style.display = "none"; return; }
+  bar.style.display = "";
   const calib = snapshot.calibration || {};
   const scenario = snapshot.scenario || {};
   const idle = $("calib-idle"), prog = $("calib-progress"), done = $("calib-done");
