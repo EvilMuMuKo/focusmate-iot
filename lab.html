@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>FocusMate Scenario Intelligence Lab</title>
+  <meta name="description" content="FocusMate 三个候选场景的需求、设计、算法、落地与监看实验台。">
+  <link rel="stylesheet" href="lab.css">
+</head>
+<body>
+  <div class="scroll-progress" aria-hidden="true"></div>
+  <div class="ambient" aria-hidden="true">
+    <div class="orb orb-a"></div>
+    <div class="orb orb-b"></div>
+    <div class="orb orb-c"></div>
+    <div class="grain"></div>
+  </div>
+
+  <header class="topbar">
+    <a class="brand" href="#overview" aria-label="FocusMate Scenario Intelligence Lab 首页">
+      <span class="brand-mark">FM</span>
+      <span class="brand-copy"><strong>FocusMate</strong><small>Scenario Intelligence Lab</small></span>
+    </a>
+    <nav class="topnav" aria-label="页面导航">
+      <a href="#scenarios">候选</a>
+      <a href="#stage">实时推断</a>
+      <a href="#chain">全链条</a>
+      <a href="#monitoring">监看</a>
+    </nav>
+    <div class="top-actions">
+      <button class="ghost-button compact" type="button" popovertarget="boundary-popover">语义边界</button>
+      <button class="ghost-button compact" id="motion-toggle" type="button" aria-pressed="false">暂停动效</button>
+      <a class="ghost-button compact" href="/">实时看板</a>
+    </div>
+  </header>
+
+  <div class="popover-card" id="boundary-popover" popover>
+    <h2>传感器语义边界</h2>
+    <p>单点超声观测波束内最近反射面的距离；IMU 观测传感器板或安装载体姿态。系统不声称直接测量人体骨架、关节角、身份或医疗级跌倒。</p>
+    <p>所有场景状态都是从距离时间序列与安装姿态中间接推断的随机变量，因此界面始终展示置信度与证据。</p>
+  </div>
+
+  <main>
+    <section class="hero section-shell" id="overview">
+      <div class="hero-visual" aria-hidden="true">
+        <span class="beam-wedge"></span>
+        <span class="sonar-ring ring-a"></span>
+        <span class="sonar-ring ring-b"></span>
+        <span class="sonar-ring ring-c"></span>
+        <span class="sensor-node"></span>
+      </div>
+      <div class="hero-copy">
+        <p class="eyebrow"><span></span> Privacy-first spatial intelligence</p>
+        <h1><span class="hero-line">看见空间</span><em>不看见人</em></h1>
+        <p class="hero-lede">把一颗低成本超声 + IMU 传感器，拆解成可验证的物理测量、概率状态估计、行为推断和不确定性决策。三条候选产品链，一次看清。</p>
+        <div class="hero-actions">
+          <a class="primary-button" href="#stage">进入实时推断</a>
+          <a class="secondary-button" href="https://github.com/EvilMuMuKo/focusmate-iot" rel="noreferrer">查看公开仓库</a>
+        </div>
+      </div>
+      <div class="hero-proof" aria-label="核心验证指标">
+        <div class="proof-card hot">
+          <span id="proof-frames">—</span>
+          <small>合成回归帧</small>
+        </div>
+        <div class="proof-card">
+          <span id="proof-scenarios">—</span>
+          <small>完整产品候选链</small>
+        </div>
+        <div class="proof-card">
+          <span>0</span>
+          <small>图像 / 音频采集</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-shell scenario-select" id="scenarios">
+      <div class="section-heading">
+        <p class="eyebrow"><span></span> Candidate systems</p>
+        <h2>三个最完善候选</h2>
+        <p>不是功能清单，而是三条可落地、可监看、可证伪的产品链。</p>
+      </div>
+      <div class="scenario-tabs" id="scenario-tabs" role="tablist" aria-label="候选场景"></div>
+      <div class="scenario-card-grid" id="scenario-cards"></div>
+    </section>
+
+    <section class="section-shell stage-section" id="stage">
+      <div class="section-heading compact-heading">
+        <p class="eyebrow"><span></span> Live inference laboratory</p>
+        <h2>从回波到决策</h2>
+        <p>拖动时间轴，观察原始测量、鲁棒滤波、变点证据、状态转移与干预策略如何逐帧对齐。</p>
+      </div>
+
+      <div class="variant-strip" aria-label="证据夹具选择">
+        <span>Evidence fixture</span>
+        <div class="variant-tabs" id="variant-tabs" role="tablist" aria-label="场景证据夹具"></div>
+      </div>
+
+      <div class="stage-shell" id="stage-shell">
+        <div class="stage-toolbar">
+          <div>
+            <p class="toolbar-kicker">Active scenario</p>
+            <h3 id="active-title">Loading…</h3>
+          </div>
+          <div class="playback-controls" aria-label="播放控制">
+            <button class="icon-button" id="restart-button" type="button" aria-label="回到开头">↺</button>
+            <button class="play-button" id="play-button" type="button" aria-label="暂停播放" aria-pressed="true"><span></span></button>
+            <button class="icon-button" id="speed-button" type="button" aria-label="切换播放速度">8×</button>
+          </div>
+          <div class="time-readout"><strong id="time-readout">00.0s</strong><small id="truth-readout">waiting</small></div>
+          <p class="sr-only" id="state-announce" aria-live="polite"></p>
+        </div>
+
+        <div class="stage-grid">
+          <figure class="scene-panel">
+            <canvas id="scene-canvas" aria-label="场景几何与超声波束动态可视化"></canvas>
+            <figcaption id="scene-caption">加载场景数据中…</figcaption>
+            <div class="scene-badge" id="scene-badge">SIM</div>
+          </figure>
+
+          <aside class="inference-panel" aria-label="推断状态面板">
+            <div class="state-row">
+              <div>
+                <p class="panel-kicker">Inferred state</p>
+                <h4 id="state-label">—</h4>
+                <p id="intervention-label" class="intervention">—</p>
+              </div>
+              <div class="confidence-dial" id="confidence-dial" role="img" aria-label="置信度">
+                <span id="confidence-value">0%</span>
+                <small>confidence</small>
+              </div>
+            </div>
+            <div class="score-strip">
+              <div class="score-copy"><span id="score-value">0</span><small id="score-caption">score</small></div>
+              <div class="score-bar"><i id="score-bar"></i></div>
+            </div>
+            <dl class="signal-list" id="signal-list"></dl>
+            <div class="evidence-chips" id="evidence-chips" aria-label="算法证据标记"></div>
+          </aside>
+        </div>
+
+        <div class="timeline-panel">
+          <div class="timeline-head">
+            <span>raw / filtered distance + change posterior</span>
+            <span id="timeline-legend">拖动画面或按 ← → 精确移动</span>
+          </div>
+          <div class="timeline-wrap" id="timeline-wrap">
+            <canvas id="timeline-canvas" aria-label="距离与变点时间序列"></canvas>
+            <div class="timeline-tooltip" id="timeline-tooltip" role="status" aria-live="polite"></div>
+            <div class="scrub-handle" id="scrub-handle" aria-hidden="true"></div>
+          </div>
+          <input id="scrub-range" type="range" min="0" max="1000" value="0" step="1" aria-label="时间轴进度">
+        </div>
+      </div>
+    </section>
+
+    <section class="section-shell chain-section" id="chain">
+      <div class="section-heading">
+        <p class="eyebrow"><span></span> Full chain</p>
+        <h2 class="chain-title"><span>需求</span><i>→</i><span>场景</span><i>→</i><span>设计</span><i>→</i><span>算法</span><i>→</i><span>落地</span><i>→</i><span>监看</span></h2>
+        <p>每个候选都必须能走完这条链；走不完的，不进入产品优先级。</p>
+      </div>
+      <div class="pipeline" aria-label="统一算法管线">
+        <div class="pipeline-node"><b>01</b><span>物理测量</span></div>
+        <div class="pipeline-node"><b>02</b><span>鲁棒滤波</span></div>
+        <div class="pipeline-node"><b>03</b><span>变点证据</span></div>
+        <div class="pipeline-node"><b>04</b><span>状态推断</span></div>
+        <div class="pipeline-node"><b>05</b><span>不确定性</span></div>
+        <div class="pipeline-node"><b>06</b><span>干预监看</span></div>
+      </div>
+      <div class="chain-tabs" id="chain-tabs" role="tablist" aria-label="链条环节"></div>
+      <article class="chain-panel" id="chain-panel" tabindex="0"></article>
+    </section>
+
+    <section class="section-shell monitoring-section" id="monitoring">
+      <div class="section-heading">
+        <p class="eyebrow"><span></span> Observability</p>
+        <h2>监看不是附加大屏，而是产品闭环</h2>
+        <p>下列指标来自当前合成回归 fixture，用于防止算法退化；真实性能必须通过实机与人体采集重新证明。</p>
+      </div>
+      <div class="monitor-grid">
+        <div class="metric-panel">
+          <h3>回归指标</h3>
+          <div class="metric-grid" id="metric-grid"></div>
+          <div class="monitor-contract">
+            <h4>闭环合同</h4>
+            <div class="contract-row"><strong>告警质量</strong><span>false alarms/hour、检测延迟、snooze/override rate 必须与准确率同时报告。</span></div>
+            <div class="contract-row"><strong>传感健康</strong><span>valid echo ratio、安装角漂移、outlier/NIS、MQTT reconnect 进入同一健康视图。</span></div>
+            <div class="contract-row"><strong>用户主权</strong><span>低置信度不强判；控制先建议后执行；人工 override 永远可见、可逆、可审计。</span></div>
+          </div>
+        </div>
+        <div class="event-panel">
+          <h3>事件流</h3>
+          <ol class="event-list" id="event-list"></ol>
+        </div>
+        <div class="evidence-panel">
+          <h3>证据边界</h3>
+          <div id="evidence-copy"></div>
+        </div>
+        <div class="stress-panel">
+          <div class="stress-head">
+            <h3>鲁棒性压力屏</h3>
+            <span>synthetic stress · not field evidence</span>
+          </div>
+          <div class="stress-summary" id="stress-summary">正在加载 stress benchmark…</div>
+        </div>
+        <div class="policy-panel">
+          <div class="stress-head">
+            <h3>计数决策操作点</h3>
+            <span>cost-aware calibration · synthetic prior</span>
+          </div>
+          <div class="policy-summary" id="policy-summary">正在加载 policy calibration…</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-shell closing-section">
+      <div class="closing-card">
+        <p class="eyebrow"><span></span> Engineering contract</p>
+        <h2>不宣称看得更多，只证明判断得更稳。</h2>
+        <p>FocusMate 的前沿性不在视觉噱头，而在于每个像素背后都有可追溯的物理模型、概率证据、验证指标和语义边界。</p>
+        <div class="closing-links">
+          <a class="secondary-button" href="/">打开实时硬件看板</a>
+          <a class="ghost-button" href="https://github.com/EvilMuMuKo/focusmate-iot/tree/main/docs/candidates" rel="noreferrer">阅读候选档案</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>FocusMate Scenario Intelligence Lab</span>
+    <span>Edge inference · uncertainty-first · privacy-first</span>
+  </footer>
+
+  <noscript><div class="noscript">此实验台需要 JavaScript 才能加载场景推断数据。</div></noscript>
+  <script type="module" src="lab.js"></script>
+</body>
+</html>
